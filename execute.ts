@@ -20,7 +20,9 @@ const GUIDANCE = [
 	'Call eval with language js and the entire code set to jev_execute({"goal":"objective, scope and completion condition","tools":["active_tool_name"]}). Use JSON inside the parentheses.',
 	'The executor runs a fast model over the specified session tools and can ask Jev to choose among candidate next steps. Include relevant tool inputs and access constraints in the goal.',
 	'When exact tool arguments are already available, supply calls: [{"id":"lookup","name":"active_tool_name","args":{}}] so the worker can invoke them by ID.',
-	'When each fresh Neo observation must determine the next click, use jev_follow({"goal":"...","url":"...","observe":"read-only Neo script body","maxClicks":4}) as the entire JS eval code. The observe body gets page and previous evidence and returns {state, evidence, candidates:[{ref,label}]} or {state, evidence, done:true}.',
+	'For adaptive navigation use jev_follow({"goal":"...","url":"...","observe":"read-only Neo script body","maxActions":8}) as the entire JS eval code. Return {state, evidence, progress?, candidates:[...]}, or {state, evidence, done:true} once verified. Candidates are {ref,label} for clicks, {kind:"scroll",direction,amount,ref?,label}, or {kind:"wait",for:"text"|"selector",value,timeout?,label}. One candidate runs directly. Jev chooses among multiple candidates.',
+	'If observation only needs the accessibility tree, add snapshot:{mode:"interactive",depth:12}. The observe body is synchronous and reads the supplied snapshot instead of calling page methods.',
+	'If full observation is expensive, optionally provide a synchronous recheck body using snapshot and previous. Return {progress,candidates} only when the snapshot can verify the same explicit progress token and current valid target. Full observe still verifies completion.',
 	'For a direct lookup or a known single tool call, call that tool directly.'
 ].join('\n')
 
@@ -136,7 +138,15 @@ export function registerExecutor(pi: ExtensionAPI, h: Harness, modelSpec: string
 			.url()
 			.regex(/^https?:\/\//i),
 		observe: z.string().trim().min(1).max(16_000),
-		maxClicks: z.number().int().min(1).max(8).default(4)
+		recheck: z.string().trim().min(1).max(16_000).optional(),
+		maxClicks: z.number().int().min(1).max(8).default(4),
+		maxActions: z.number().int().min(1).max(24).optional(),
+		snapshot: z
+			.object({
+				mode: z.enum(['full', 'interactive']).default('interactive'),
+				depth: z.number().int().min(1).max(100).default(12)
+			})
+			.optional()
 	})
 	pi.registerTool({
 		name: JUDGE_TOOL,
@@ -216,7 +226,17 @@ export function registerExecutor(pi: ExtensionAPI, h: Harness, modelSpec: string
 				}
 			if (!pi.getActiveTools().includes(NEO_RUN))
 				return { block: true, reason: 'BrowserOS Neo run is unavailable.' }
-			return { input: { timeout: 120, ...input, code: followCode(parsed.data, JUDGE_TOOL) } }
+			const { maxActions, ...follow } = parsed.data
+			return {
+				input: {
+					timeout: 120,
+					...input,
+					code: followCode(
+						maxActions === undefined ? follow : { ...follow, maxActions },
+						JUDGE_TOOL
+					)
+				}
+			}
 		}
 		const parsed = inputSchema.safeParse(args)
 		if (!parsed.success)

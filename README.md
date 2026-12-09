@@ -86,19 +86,49 @@ When inputs are already prepared, pass `calls` with an `id`, tool `name`, and
 `args` for each. The worker invokes the supplied arguments by ID and can batch
 independent calls. This keeps long query scripts out of its tool arguments.
 
-### Choose a click from each Neo observation
+### Follow changing pages in BrowserOS Neo
 
-Pass `jev_follow({"goal":"...","url":"https://...","observe":"...","maxClicks":4})`
-as the entire JavaScript `eval` code. Provide a read-only Neo script body that
-uses `page` and, after a click, `previous` (the prior local evidence). Return
-`{state, evidence, candidates: [{ref, label}]}` with one to four permitted
-navigation refs from the current snapshot, or `{state, evidence, done: true}`
-when the completion condition is met. Keep `state` and labels short and free of
-credentials. Only these descriptions are sent to Jev for choosing a click.
+Pass `jev_follow({"goal":"...","url":"https://...","observe":"...","maxActions":8})`
+as the entire JavaScript `eval` code. The read-only Neo script body gets `page`
+and `previous`, the evidence observed before the last action. Return
+`{state, evidence, done: true}` only after verifying the result. Otherwise return
+`{state, evidence, candidates}` with one to five distinct action labels.
 
-The workflow opens its own tab and reuses the Neo session. Each nonterminal
-observation goes to Jev, and its selection drives one click in the next Neo
-call. If Jev abstains, the workflow returns the evidence collected so far.
+- Click a current snapshot ref with `{ref, label}`.
+- Scroll with `{kind: 'scroll', direction: 'down', amount: 560, ref, label}`.
+  Set `ref` to target an inner scrolling container, or omit it for page scrolling.
+- Wait with `{kind: 'wait', for: 'text', value, timeout: 3000, label}`. Use
+  `for: 'selector'` for CSS matches. The maximum wait per action is 5 seconds.
+
+One candidate runs directly. Consecutive unambiguous actions share one Neo call.
+For multiple candidates Jev chooses once, then Neo reobserves the page and checks
+the target before acting. Only the goal, state summary and action labels go to
+Jev. Keep them free of credentials. Evidence stays local.
+
+When the accessibility tree provides all the evidence, add
+`"snapshot":{"mode":"interactive","depth":12}` to the call. In this mode the
+`observe` body is synchronous, reads `snapshot.text` or `snapshot.refs`, and
+does not receive a `page` handle. Neo verifies the URL returned with the same
+snapshot. This avoids separate URL checks on unambiguous steps. Use the default
+observer for chart readers and other page methods.
+
+When a full observation is expensive, `recheck` can supply a synchronous script
+body that reads `snapshot` and `previous`, immediately after Jev chooses a
+target. Return `{progress, candidates}` only when the snapshot can confirm the
+same explicit progress token as `observe` and which actions still apply. The
+token must cover every condition that makes the choice valid. Neo checks the
+URL and target node before using this result. When the check cannot confirm the
+choice, return nothing and Neo runs the full observation. `observe` still
+verifies completion. The `timing.fastRechecks` count tracks this path.
+
+Return an optional `progress` string such as an expanded panel name or the
+visible row range. Otherwise the page URL, state and action labels determine
+progress. A click that makes no progress is skipped for that observation, so a
+different candidate can be tried. Two consecutive actions without progress end
+the run with its evidence. Jev receives the labels and outcomes of up to three
+recent actions when another decision is needed.
+The action budget defaults to four. Legacy `maxClicks` works for click workflows.
+The result includes Neo and Jev call counts, action timings and elapsed time.
 
 ### Read multiple paths in one omp eval call
 
