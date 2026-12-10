@@ -12,12 +12,17 @@
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import {
+	createGrepTool,
+	type ExtensionAPI,
+	type ExtensionContext
+} from '@earendil-works/pi-coding-agent'
 import type { ExtensionAPI as OmpExtensionAPI } from '@oh-my-pi/pi-coding-agent'
 
 import { registerDelegate, type RoutedDelegate } from './delegate.ts'
 import { registerToolDiscovery } from './discover.ts'
 import { registerExecutor } from './execute.ts'
+import { registerJevGrep } from './grep.ts'
 import { ask } from './jev.ts'
 import { registerReadMany } from './read-many.ts'
 import { onBeforeAgentStart } from './route.ts'
@@ -167,6 +172,7 @@ export default function (pi: ExtensionAPI) {
 		delegateModel && omp ? registerDelegate(omp, h, delegateModel) : undefined
 	if (omp) {
 		registerToolDiscovery(omp, h)
+		registerJevGrep(omp, h, createGrepTool)
 		const executorModel =
 			process.env.PI_JEV_EXECUTOR_MODEL?.trim() || h.config.executorModel || '@smol'
 		registerExecutor(omp, h, executorModel)

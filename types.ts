@@ -74,7 +74,7 @@ export const DISCOVER_TOOL = 'jev_find_tools'
 
 export const THRESHOLD_ALWAYS_KEEP = ['read', DELEGATE_TOOL]
 
-export const READ_TOOLS = ['read', 'grep', 'find', 'ls', DELEGATE_TOOL, DISCOVER_TOOL]
+export const READ_TOOLS = ['read', 'grep', 'jev_grep', 'find', 'ls', DELEGATE_TOOL, DISCOVER_TOOL]
 
 export const active = (h: Harness): boolean =>
 	h.config.mode !== 'off' && !!resolveJevApiKey(h.config)
