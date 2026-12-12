@@ -14,16 +14,28 @@ const TOP_FILES = 5
 
 type Candidate = { path: string; matches: string[] }
 
-function visibleMatches(text: string, details: unknown): Candidate[] {
-	if (
-		!details ||
-		typeof details !== 'object' ||
-		!('files' in details) ||
-		!Array.isArray(details.files) ||
-		details.files.length < MIN_FILES
-	) {
-		return []
+// The Pi SDK emits path:line: text and only attaches details for limits or truncation.
+function flatMatches(text: string): Candidate[] {
+	const files = new Map<string, Candidate>()
+	for (const line of text.split('\n')) {
+		const match = /^(.+?):([1-9]\d*): (.*)$/.exec(line)
+		if (!match) continue
+		const path = match[1]!
+		let file = files.get(path)
+		if (!file) {
+			if (files.size === MAX_FILES) continue
+			file = { path, matches: [] }
+			files.set(path, file)
+		}
+		if (file.matches.length < MAX_LINES_PER_FILE)
+			file.matches.push(short(`*${match[2]}|${match[3]}`, 240))
 	}
+	return [...files.values()]
+}
+
+function visibleMatches(text: string, details: unknown): Candidate[] {
+	if (!details || typeof details !== 'object' || !('files' in details)) return flatMatches(text)
+	if (!Array.isArray(details.files) || details.files.length < MIN_FILES) return []
 	const files = new Set(details.files.filter((path: unknown) => typeof path === 'string'))
 	const directories: string[] = []
 	const candidates: Candidate[] = []

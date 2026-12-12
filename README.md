@@ -40,6 +40,8 @@ Use a project-relative directory to narrow `scope`. Up to eight extra literal te
 
 Set `judge: true` to let Jev prioritize direct evidence instead of using `rerank`. It is off by default. This sends your search goal and up to six local snippets (1,200 characters each) to the configured gateway, one independent question per snippet in a shared request. A lead needs a Noul score of at least 0.8 and a gap of at least 0.1 over the runner-up. For a separated lead scoring 0.5 to below 0.8, the tool may check one wider window (up to 31 lines) within the same 1.5-second judgment budget. The budget excludes local discovery. Ambiguity, a changed file, a timeout or a failed review leaves local results in place. `details.decision` reports `local`, `accepted`, `expanded` or `abstained`. Selection gives a lead, not a guarantee of correctness.
 
+For regex searches, call `jev_grep` with `pattern`, `goal` and optional `path` or `ignoreCase`. With Jev configured in `on` mode, matches in at least three visible files can produce a ranked shortlist. The tool sends up to two matching lines per file for up to twelve files. It keeps the original grep output and warnings, including when ranking is unavailable.
+
 ### Trace potential callers and callees
 
 ```json
