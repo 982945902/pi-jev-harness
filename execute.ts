@@ -11,6 +11,8 @@ const LABEL_PREFIX = 'jevexec-'
 
 const MIN_CONFIDENCE = 0.65
 
+const MAX_PREPARED_CALLS = 8
+
 const READ_TOOLS = { read: true, grep: true, glob: true, find: true, ls: true, [NEO_RUN]: true }
 
 type PreparedCall = { id: string; name: string; args: Record<string, unknown> }
@@ -26,7 +28,11 @@ const GUIDANCE = [
 	'For a direct lookup or a known single tool call, call that tool directly.'
 ].join('\n')
 
-function executorCode(
+export function judgeGoal(goal: string): string {
+	return goal.trim().slice(0, 600)
+}
+
+export function executorCode(
 	goal: string,
 	tools: Record<string, string>,
 	calls: PreparedCall[],
@@ -41,35 +47,52 @@ function executorCode(
 	const judgeName = 'jev_choose_' + label.slice(${LABEL_PREFIX.length});
 	const steps = [];
 	const started = performance.now();
+	const failureMessage = (name, ...causes) => {
+		for (const cause of causes) {
+			const message = typeof cause === 'string' ? cause : cause?.message;
+			if (typeof message === 'string' && message.trim()) return message.trim();
+		}
+		return 'Tool call failed: ' + name;
+	};
 	const run = async (name, args, id) => {
 		const start = performance.now();
 		log('Jev executor running ' + (id ?? name));
+		let failed = true;
 		try {
-			return await tool[name](args);
+			const value = await tool[name](args);
+			failed = value?.hasError === true;
+			if (id === undefined) return value;
+			const result = value?.details?.structuredContent;
+			if (!failed) return {id, result: result === undefined ? value : result};
+			const error = failureMessage(name, value.text, value.details?.error, result?.error, result, value.error);
+			return result === undefined ? {id, error} : {id, error, result};
+		} catch (error) {
+			if (id === undefined) throw error;
+			return {id, error: failureMessage(name, error)};
 		} finally {
 			const ms = Math.round(performance.now() - start);
-			steps.push({name, ...(id ? {id} : {}), ms});
+			steps.push({name, ...(id ? {id} : {}), ms, failed});
 			log('Jev executor finished ' + (id ?? name) + ' in ' + ms + ' ms');
 		}
 	};
 	if (prepared.size) {
 		const ids = [...prepared.keys()];
 		await tool(async ({ids}) => {
+			if (!Array.isArray(ids) || !ids.length || ids.length > ${MAX_PREPARED_CALLS}) {
+				throw new Error('Select 1–${MAX_PREPARED_CALLS} prepared call IDs.');
+			}
 			const batch = [...new Set(ids)].map(id => {
 				const call = prepared.get(id);
 				if (!call) throw new Error('Unknown prepared call: ' + id);
 				return call;
 			});
-			return await Promise.all(batch.map(async ({id, name, args}) => {
-				const result = await run(name, args, id);
-				return {id, result: result?.details?.structuredContent ?? result};
-			}));
+			return await Promise.all(batch.map(({id, name, args}) => run(name, args, id)));
 		}, {
 			name: useName,
-			description: 'Run one or more prepared read-only calls by ID. Batch independent calls only.',
+			description: 'Batch independent read-only calls by ID. Each distinct ID returns a result or an error, in request order. Errors may include partial results.',
 			parameters: {
 				type: 'object', additionalProperties: false, required: ['ids'],
-				properties: {ids: {type: 'array', items: {type: 'string', enum: ids}, minItems: 1, maxItems: ids.length}}
+				properties: {ids: {type: 'array', items: {type: 'string', enum: ids}, minItems: 1, maxItems: ${MAX_PREPARED_CALLS}}}
 			}
 		});
 	} else {
@@ -85,6 +108,7 @@ function executorCode(
 			}
 		});
 	}
+	let judgeRegistered = false;
 	try {
 		await tool(async ({state, candidates}) => await run(${JSON.stringify(JUDGE_TOOL)}, {goal, state, candidates}), {
 			name: judgeName,
@@ -94,6 +118,7 @@ function executorCode(
 				properties: {state: {type: 'string'}, candidates: {type: 'array', items: {type: 'string'}, minItems: 2, maxItems: 5}}
 			}
 		});
+		judgeRegistered = true;
 		const prompt = [
 			'Complete the read-only objective below using ' + useName + (prepared.size ? ' to invoke prepared calls by ID.' : ' for the listed session tools.'),
 			'Use only the tools supplied for this objective. Keep the original scope, access limits and session identity.',
@@ -108,8 +133,11 @@ function executorCode(
 		const result = await worker.wait();
 		print({result, metrics: {worker: worker.id, elapsedMs: Math.round(performance.now() - started), steps}});
 	} finally {
-		await tool.undefine(useName);
-		await tool.undefine(judgeName);
+		try {
+			if (judgeRegistered) await tool.undefine(judgeName);
+		} finally {
+			await tool.undefine(useName);
+		}
 	}
 }`
 }
@@ -128,7 +156,7 @@ export function registerExecutor(pi: ExtensionAPI, h: Harness, modelSpec: string
 					args: z.record(z.string(), z.unknown())
 				})
 			)
-			.max(8)
+			.max(MAX_PREPARED_CALLS)
 			.optional()
 	})
 	const followSchema = z.object({
@@ -167,7 +195,7 @@ export function registerExecutor(pi: ExtensionAPI, h: Harness, modelSpec: string
 			const criteria = Object.fromEntries(keys.map((key, index) => [key, candidates[index]]))
 			const result = await h.jev(
 				'executor_step',
-				{ goal: short(goal.split('\n', 1)[0], 600), state },
+				{ goal: judgeGoal(goal), state },
 				{
 					next: choice(
 						'Choose the next step supported by the observed evidence and task scope. Choose undecided when evidence is insufficient.',

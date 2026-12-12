@@ -10,6 +10,7 @@ type Result = {
 	status: string
 	reason: string
 	evidence: unknown[]
+	steps: { actions: { kind: string; label: string; failed: boolean; ms: number }[] }[]
 	timing: {
 		neoCalls: number
 		judgeCalls: number
@@ -29,6 +30,9 @@ async function follow(
 		snapshot?: boolean
 		recheck?: string
 		changeProgress?: boolean
+		partialAt?: number
+		failClick?: boolean
+		failJudge?: boolean
 	} = {}
 ) {
 	let current = url
@@ -37,12 +41,14 @@ async function follow(
 	let nodeOffset = 0
 	let marker = 'current filters'
 	let closed = false
+	let snapshots = 0
 	const actions: unknown[][] = []
 	const page = {
 		id: 9,
 		info: () => ({ url: current }),
 		snapshot: () => ({
 			url: current,
+			partial: ++snapshots === options.partialAt,
 			phase,
 			marker,
 			primary: `e${1 + refOffset}`,
@@ -51,6 +57,7 @@ async function follow(
 		resolveRef: (ref: string) => ({ backendNodeId: Number(ref.slice(1)) - refOffset + nodeOffset }),
 		click(ref: string) {
 			actions.push(['click', ref])
+			if (options.failClick) throw new Error('Unknown click outcome')
 			phase++
 			if (options.redirect) current = 'https://example.com.invalid/elsewhere'
 		},
@@ -79,6 +86,7 @@ async function follow(
 			return { details: { structuredContent: { ok: true, value, session: 'trial' } } }
 		},
 		judge() {
+			if (options.failJudge) throw new Error('Judge unavailable')
 			refOffset += 10
 			if (options.replaceTarget) nodeOffset += 100
 			if (options.changeProgress) marker = 'new filters'
@@ -237,6 +245,45 @@ const readChoices = `
 const recheckChoices = `
 	return {progress: snapshot.marker, candidates: [{ref: snapshot.primary, label: 'Open metrics'}]};
 `
+
+void test('a partial final snapshot cannot establish completion', async () => {
+	const { result, actions } = await follow(snapshotObservation, { snapshot: true, partialAt: 2 })
+	assert.equal(result.status, 'blocked')
+	assert.match(result.reason, /Incomplete Neo snapshot/)
+	assert.deepEqual(result.evidence, [0])
+	assert.deepEqual(actions, [['click', 'e1']])
+})
+
+void test('falls back to a full observation after an incomplete fast recheck', async () => {
+	const { result, actions } = await follow(readChoices, { recheck: recheckChoices, partialAt: 2 })
+	assert.equal(result.status, 'completed')
+	assert.equal(result.timing.fastRechecks, 0)
+	assert.deepEqual(result.evidence.slice(0, 2), ['current filters', 'current filters'])
+	assert.deepEqual(actions, [['click', 'e11']])
+})
+
+void test('charges a failed click once and retains its evidence without retrying', async () => {
+	const { result, actions } = await follow(snapshotObservation, { snapshot: true, failClick: true })
+	assert.equal(result.status, 'blocked')
+	assert.match(result.reason, /Unknown click outcome/)
+	assert.deepEqual(result.evidence, [0])
+	assert.deepEqual(actions, [['click', 'e1']])
+	const attempted = result.steps.flatMap((step) => step.actions)
+	assert.equal(result.timing.actions, 1)
+	assert.equal(attempted.length, 1)
+	const [click] = attempted
+	assert.ok(click && click.ms >= 0 && click.failed)
+	assert.equal(click.label, 'Advance')
+})
+
+void test('charges a rejected judgment and closes the tab without clicking', async () => {
+	const { result, actions } = await follow(choose, { failJudge: true })
+	assert.equal(result.status, 'blocked')
+	assert.match(result.reason, /Judge unavailable/)
+	assert.equal(result.timing.judgeCalls, 1)
+	assert.deepEqual(result.evidence, [0])
+	assert.deepEqual(actions, [])
+})
 
 void test('resumes on the same progress and node without rereading evidence', async () => {
 	const { result, actions } = await follow(readChoices, { recheck: recheckChoices })

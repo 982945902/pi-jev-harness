@@ -1,19 +1,24 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent'
 
 import { resolveJevApiKey, type Question, type Result } from './jev.ts'
+import type { JevTelemetry } from './telemetry.ts'
 
 export type Mode = 'on' | 'log' | 'off' // log = ask Jev and record, change nothing
 
 export type Config = {
 	mode: Mode
 	route: boolean
+	autoDelegate: boolean
 	routeStrategy?: 'compact' | 'full'
+	adaptive: boolean
+	reuseContext: boolean
 	prefetch: boolean
 	trim: boolean
 	loop: boolean
 	guard: boolean
 	prefetchFiles: number
 	prefetchLines: number
+	routeBudgetMs: number
 	prefetchBudgetMs: number
 	delegateBudgetMs: number
 	trimMinChars: number
@@ -27,35 +32,44 @@ export type Config = {
 	executorModel?: string
 }
 
-export type Stats = {
-	jevCalls: number
-	jevMs: number
-	jevTokens: number
-	errors: number
-	turns: number
-	prefetchSkipped: number
-	toolsHidden: number
-	prefetched: number
-	trimmed: number
-	charsSaved: number
-	loopsCaught: number
-	guardAsked: number
-	guardBlocked: number
+export class Stats {
+	jevCalls = 0
+	jevMs = 0
+	jevTokens = 0
+	errors = 0
+	turns = 0
+	replays = 0
+	routeAbstained = 0
+	routeTimeouts = 0
+	adaptiveSkips = 0
+	contextHits = 0
+	delegateTokens = 0
+	prefetchTimeouts = 0
+	prefetchSkipped = 0
+	toolsHidden = 0
+	prefetched = 0
+	trimmed = 0
+	charsSaved = 0
+	loopsCaught = 0
+	guardAsked = 0
+	guardBlocked = 0
 }
 
-export type RecentCall = { tool: string; key: string; input: unknown }
+export type RecentCall = { id: string; tool: string; key: string; input: unknown; digest?: string }
 
 export type Block = { block: true; reason: string }
 
-export type Candidate = { path: string; matched: { term: string; line: string; at: number }[] }
+export type Excerpt = { revision: string; ranges: { start: number; end: number }[] }
 
 export type Harness = {
 	config: Config
+	toolsOnly?: boolean
+	telemetry?: JevTelemetry
 	stats: Stats
 	task: string
 	allTools: string[] | null
 	recent: RecentCall[]
-	sent: Set<string>
+	sent: Map<string, Excerpt>
 	loopChecked: boolean
 	status: (ctx: ExtensionContext, text?: string) => void
 	log: (entry: Record<string, unknown>) => void
@@ -72,11 +86,20 @@ export const DELEGATE_TOOL = 'jev_delegate'
 
 export const DISCOVER_TOOL = 'jev_find_tools'
 
-export const THRESHOLD_ALWAYS_KEEP = ['read', DELEGATE_TOOL]
+export const POINT_TOOLS = [
+	'jev_search',
+	'jev_extract',
+	'jev_verify',
+	'jev_diff',
+	'jev_timeline',
+	'jev_trace'
+]
+
+export const THRESHOLD_ALWAYS_KEEP = ['read', 'eval', DELEGATE_TOOL, DISCOVER_TOOL, ...POINT_TOOLS]
 
 export const READ_TOOLS = ['read', 'grep', 'jev_grep', 'find', 'ls', DELEGATE_TOOL, DISCOVER_TOOL]
 
-export const active = (h: Harness): boolean =>
+export const active = (h: Pick<Harness, 'config'>): boolean =>
 	h.config.mode !== 'off' && !!resolveJevApiKey(h.config)
 
 export const short = (value: unknown, max = 300): string => {

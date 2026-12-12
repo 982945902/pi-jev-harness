@@ -9,25 +9,90 @@ const GUIDANCE = [
 	'Choose targeted line ranges. For broad scans, use `read_many({"paths":["a.ts","b.ts"],"maxCharsPerPath":4000})` for previews and follow up on useful ranges.'
 ].join('\n')
 
+// Consume quoted strings whole so punctuation and option names inside paths stay literal.
+const LITERALS =
+	/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b(?:paths|maxCharsPerPath)(?=\s*:)|,(?=\s*(?:[\]}]|$))/gs
+
+function jsonToken(token: string): string {
+	if (token === ',') return ''
+	if (token.startsWith('"')) return token
+	if (!token.startsWith("'")) return JSON.stringify(token)
+	// Keep JSON escapes intact, including escaped backslashes before a quote.
+	const body = token.slice(1, -1).replace(/\\.|"/gs, (escape) => {
+		if (escape === "\\'") return "'"
+		if (escape === '"') return '\\"'
+		return escape
+	})
+	return `"${body}"`
+}
+
 function batchCode(paths: readonly string[], maxChars?: number): string {
 	const preview =
 		maxChars === undefined
 			? ''
 			: `
-		if (result.status === 'fulfilled' && !result.value?.hasError && typeof text === 'string' && text.length > ${maxChars}) {
-			const end = text.lastIndexOf('\\n', ${maxChars} - 1) + 1 || ${maxChars};
-			text = text.slice(0, end) + '\\n[read_many preview: ' + (text.length - end) + ' characters omitted. Read a narrower range for more.]';
-		}`
+			if (!value.hasError && text.length > ${maxChars}) {
+				const end = text.lastIndexOf('\\n', ${maxChars} - 1) + 1 || ${maxChars};
+				text = text.slice(0, end) + '\\n[read_many preview: ' + (text.length - end) + ' characters omitted. Read a narrower range for more.]';
+			}`
 	return `{
 	const paths = ${JSON.stringify(paths)};
-	const results = await Promise.allSettled(paths.map(path => tool.read({ path })));
-	for (const [index, result] of results.entries()) {
-		let text = result.status === 'rejected'
-			? String(result.reason)
-			: typeof result.value === 'string' ? result.value : result.value?.text;${preview}
-		print(JSON.stringify(paths[index]) + '\\n' + text);
+	const pending = paths.entries();
+	const results = [];
+	async function worker() {
+		for (const [index, path] of pending) {
+			let value;
+			try {
+				value = await tool.read({ path });
+			} catch (error) {
+				results[index] = String(error);
+				continue;
+			}
+			let text = typeof value === 'string' ? value : value.text;${preview}
+			results[index] = text;
+		}
+	}
+	await Promise.all(Array.from({ length: Math.min(4, paths.length) }, worker));
+	for (const [index, path] of paths.entries()) {
+		print(JSON.stringify(path) + '\\n' + results[index]);
 	}
 }`
+}
+
+export function expandReadMany(code: string): string | { block: true; reason: string } | undefined {
+	const args = /^\s*read_many\s*\(([\s\S]*)\)\s*;?\s*$/.exec(code)?.[1]
+	if (args === undefined) return undefined
+	let inputArgs: unknown
+	try {
+		inputArgs = JSON.parse(args.replace(LITERALS, jsonToken))
+	} catch {
+		return {
+			block: true,
+			reason:
+				'Use literal paths in read_many(["a", "b"]) or read_many({paths:["a", "b"], maxCharsPerPath:4000}). For computed paths, call tool.read({ path }) directly.'
+		}
+	}
+	const options =
+		inputArgs && typeof inputArgs === 'object' && !Array.isArray(inputArgs) ? inputArgs : undefined
+	const paths = options && 'paths' in options ? options.paths : inputArgs
+	const maxChars = options && 'maxCharsPerPath' in options ? options.maxCharsPerPath : undefined
+	if (
+		options &&
+		(typeof maxChars !== 'number' || !Number.isSafeInteger(maxChars) || maxChars < 1)
+	) {
+		return {
+			block: true,
+			reason: 'read_many preview requires a positive integer maxCharsPerPath.'
+		}
+	}
+	if (
+		!Array.isArray(paths) ||
+		!paths.length ||
+		!paths.every((path: unknown) => typeof path === 'string' && path.trim())
+	) {
+		return { block: true, reason: 'read_many expects at least one non-empty path string.' }
+	}
+	return batchCode(paths, typeof maxChars === 'number' ? maxChars : undefined)
 }
 
 export function registerReadMany(pi: ExtensionAPI, enabled: () => boolean): void {
@@ -41,44 +106,8 @@ export function registerReadMany(pi: ExtensionAPI, enabled: () => boolean): void
 	pi.on('tool_call', ({ toolName, input }) => {
 		if (toolName !== 'eval' || input.language !== 'js' || !enabled()) return undefined
 		if (typeof input.code !== 'string') return undefined
-		const args = /^\s*read_many\s*\(([\s\S]*)\)\s*;?\s*$/.exec(input.code)?.[1]
-		if (args === undefined) return undefined
-		let inputArgs: unknown
-		try {
-			inputArgs = JSON.parse(args)
-		} catch {
-			return {
-				block: true,
-				reason: 'read_many expects JSON path strings or a preview options object.'
-			}
-		}
-		const options =
-			inputArgs && typeof inputArgs === 'object' && !Array.isArray(inputArgs)
-				? inputArgs
-				: undefined
-		const paths = options && 'paths' in options ? options.paths : inputArgs
-		const maxChars = options && 'maxCharsPerPath' in options ? options.maxCharsPerPath : undefined
-		if (
-			options &&
-			(typeof maxChars !== 'number' || !Number.isSafeInteger(maxChars) || maxChars < 1)
-		) {
-			return {
-				block: true,
-				reason: 'read_many preview requires a positive integer maxCharsPerPath.'
-			}
-		}
-		if (
-			!Array.isArray(paths) ||
-			!paths.length ||
-			!paths.every((path: unknown) => typeof path === 'string' && path.trim())
-		) {
-			return { block: true, reason: 'read_many expects at least one non-empty path string.' }
-		}
-		return {
-			input: {
-				...input,
-				code: batchCode(paths, typeof maxChars === 'number' ? maxChars : undefined)
-			}
-		}
+		const code = expandReadMany(input.code)
+		if (typeof code !== 'string') return code
+		return { input: { ...input, code } }
 	})
 }

@@ -1,0 +1,37 @@
+[
+	{
+		"id": "named-output",
+		"kind": "named",
+		"prompt": "Read only tools.ts. Which two kinds of output bypass trimming based on errors or content type? How much of the end of a repetitive result does the head mode keep? Answer in one sentence.",
+		"expect": [
+			"Failed tool results bypass trimming.",
+			"A result containing non-text content bypasses trimming.",
+			"Head mode retains the final 500 characters."
+		]
+	},
+	{
+		"id": "vague-routing",
+		"kind": "vague",
+		"prompt": "Find higherCost in this extension. What are the minimum ratings per group and the duration and token cost thresholds for backing off? Return only a JSON object with minRatedPerGroup (number), statistic (mean or median), durationIncreasePercent and tokenIncreasePercent (numbers in percentage points), comparison (> or >=), bothRequired (boolean) and backOffIfPassRateImproves (boolean). Use the implementation as evidence.",
+		"expect": {
+			"minRatedPerGroup": 3,
+			"statistic": "median",
+			"durationIncreasePercent": 20,
+			"tokenIncreasePercent": 20,
+			"comparison": ">",
+			"bothRequired": true,
+			"backOffIfPassRateImproves": false
+		}
+	},
+	{
+		"id": "vague-chinese",
+		"kind": "vague",
+		"prompt": "只读查找 ContextMemory 的实现。只返回一个 JSON 对象，字段为「最大行范围数」「每范围最多词数」（数字）、「保存源码正文」「保存词的哈希」（布尔值）。",
+		"expect": {
+			"最大行范围数": 32,
+			"每范围最多词数": 128,
+			"保存源码正文": false,
+			"保存词的哈希": true
+		}
+	}
+]

@@ -1,7 +1,7 @@
 {
 	"name": "pi-jev-harness",
 	"version": "0.1.0",
-	"description": "Pi extension: TypeSafe's Jev does the reasoning around tool calls (routing, context pre-fetch, result trimming, loop control, guard) so the main model spends its tokens on generation only.",
+	"description": "Code search and tracing, log extraction, JSON comparison, timeline alignment, read-only queries and verification for OMP, with optional Pi automation.",
 	"keywords": [
 		"pi-package",
 		"typesafe",

@@ -25,6 +25,10 @@ const browserLoop = String.raw`
 			const snapshot = await page.snapshot(options);
 			metrics.runnerSnapshots++;
 			const url = checkUrl(snapshot.url);
+			if (snapshot.partial || snapshot.frameErrors?.length) {
+				if (observer === recheck) return {url};
+				throw new Error('Incomplete Neo snapshot: some frames could not be read');
+			}
 			return {url, observation: observer(undefined, checkpoint.previous, snapshot)};
 		}
 		const before = await scope();
@@ -56,9 +60,7 @@ const browserLoop = String.raw`
 		const node = await page.resolveRef(ref);
 		return Number.isSafeInteger(node?.backendNodeId) ? [node.sessionId ?? '', node.backendNodeId] : null;
 	};
-	const act = async (c) => {
-		const started = Date.now();
-		const action = {kind: c.kind, label: c.label};
+	const act = async (c, action) => {
 		if (c.kind === 'click') {
 			const result = await page.click(c.ref);
 			if (result?.dialogOpen || result?.fileChooserOpen) throw new Error('Click opened a dialog or file picker');
@@ -69,7 +71,6 @@ const browserLoop = String.raw`
 			const result = c.for === 'text' ? await page.waitForText(c.value, options) : await page.waitForSelector(c.value, options);
 			action.matched = result?.matched === true;
 		}
-		return {...action, ms: Date.now() - started};
 	};
 	const seen = [];
 	const executed = [];
@@ -77,11 +78,18 @@ const browserLoop = String.raw`
 	const metrics = {urlChecks: 0, runnerSnapshots: 0, fastRechecks: 0};
 	const out = (fields) => ({pageId: page.id, seen, executed, checkpoint, metrics, ...fields});
 	const perform = async (action, progress, evidence) => {
+		const start = Date.now();
+		const attempt = {kind: action.kind, label: action.label, failed: true};
+		checkpoint.count++;
+		try {
+			await act(action, attempt);
+			attempt.failed = false;
+		} finally {
+			executed.push({...attempt, ms: Date.now() - start});
+		}
 		checkpoint.stale = 0;
 		checkpoint.previous = evidence;
 		checkpoint.lastAction = {progress, key: key(action), kind: action.kind, label: action.label};
-		checkpoint.count++;
-		executed.push(await act(action));
 	};
 	try {
 		if (recheck && pending?.node && pending.hasExplicitProgress && checkpoint.count < maxActions) {
@@ -178,15 +186,20 @@ export function followCode(
 	const timing = {neoCalls: 0, neoMs: 0, judgeCalls: 0, judgeMs: 0, actions: 0, urlChecks: 0, runnerSnapshots: 0, fastRechecks: 0};
 	let pageId, session, pending, status, reason;
 	let checkpoint = {count: 0, stale: 0, stalls: 0, recent: [], triedClicks: []};
-	const run = async (name, args) => {
+	const run = async (name, args, kind) => {
 		const start = performance.now();
-		const result = await tool[name](args);
-		return {result, ms: Math.round(performance.now() - start)};
+		timing[kind + 'Calls']++;
+		let result, ms;
+		try {
+			result = await tool[name](args);
+		} finally {
+			ms = Math.round(performance.now() - start);
+			timing[kind + 'Ms'] += ms;
+		}
+		return {result, ms};
 	};
 	const neo = async (code) => {
-		const {result, ms} = await run(${JSON.stringify(NEO_RUN)}, {code, ...(session ? {session} : {}), timeout: 18000});
-		timing.neoCalls++;
-		timing.neoMs += ms;
+		const {result, ms} = await run(${JSON.stringify(NEO_RUN)}, {code, ...(session ? {session} : {}), timeout: 18000}, 'neo');
 		const out = result?.details?.structuredContent;
 		session = out?.session ?? session;
 		if (!out?.ok) throw new Error(out?.error ?? result?.content?.[0]?.text ?? 'Neo returned no result');
@@ -222,9 +235,7 @@ export function followCode(
 			const recent = checkpoint.recent.map(a => '\\nRecent: ' + a.label + (a.changed ? ' (progress)' : ' (no progress)')).join('');
 			const {result, ms: judgeMs} = await run(${JSON.stringify(judgeTool)}, {
 				goal, state: value.state.slice(0, 1600 - recent.length) + recent, candidates: value.choices.map(c => c.label)
-			});
-			timing.judgeCalls++;
-			timing.judgeMs += judgeMs;
+			}, 'judge');
 			const decision = result?.details?.decision;
 			step.judgeMs = judgeMs;
 			step.decision = decision;

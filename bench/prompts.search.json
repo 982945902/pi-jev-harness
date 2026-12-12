@@ -1,0 +1,74 @@
+[
+	{
+		"id": "timeline-sources",
+		"kind": "vague",
+		"prompt": "查看仓库实现。jev_timeline 至少、至多允许几个数据源？默认返回多少行？只输出 JSON 对象，数值键为 minSources、maxSources、defaultRows。",
+		"expect": { "minSources": 2, "maxSources": 6, "defaultRows": 20 }
+	},
+	{
+		"id": "diff-limits",
+		"kind": "vague",
+		"prompt": "From the implementation of jev_diff, how many ignore pointers are allowed, and what are the default and maximum output row limits? Return JSON only with integer keys maxIgnore, defaultLimit, maxLimit.",
+		"expect": { "maxIgnore": 32, "defaultLimit": 10, "maxLimit": 40 }
+	},
+	{
+		"id": "typed-snapshots",
+		"kind": "vague",
+		"prompt": "Which shared reader opens local JSON snapshots for the diff and timeline tools? Identify the function name, its maximum allowed file size in bytes, and whether malformed UTF-8 is rejected. Use the source and return only JSON with keys reader, maxBytes, rejectsBadUtf8.",
+		"expect": { "reader": "readProjectJson", "maxBytes": 4194304, "rejectsBadUtf8": true }
+	},
+	{
+		"id": "trace-depth",
+		"kind": "vague",
+		"prompt": "查看调用链追踪工具的实现。追踪默认几层、最多几层？歧义函数名是否会被继续展开？只输出 JSON，字段为 defaultDepth、maxDepth、expandsAmbiguous，最后一个为布尔值。",
+		"expect": { "defaultDepth": 2, "maxDepth": 4, "expandsAmbiguous": false }
+	},
+	{
+		"id": "discovery-shortlist",
+		"kind": "named",
+		"prompt": "In discover.ts, inspect the tool finder. What is the maximum number of candidates sent to the remote judge, the local output cap, and the query length limit? Output only JSON with number fields remote, local, chars.",
+		"expect": { "remote": 3, "local": 5, "chars": 300 }
+	},
+	{
+		"id": "batch-budget",
+		"kind": "vague",
+		"prompt": "Find the default timeout in milliseconds, default parallelism and maximum calls allowed by jev_batch (not jev_execute). Return JSON only with integer fields timeoutMs, parallelism, calls.",
+		"expect": { "timeoutMs": 15000, "parallelism": 4, "calls": 16 }
+	},
+	{
+		"id": "extract-window",
+		"kind": "vague",
+		"prompt": "根据日志证据提取工具的实现，默认上下文行数、默认输出总行数、最大请求关联 ID 数分别是多少？只输出 JSON，字段为 context、lines、ids，值为整数。",
+		"expect": { "context": 1, "lines": 16, "ids": 8 }
+	},
+	{
+		"id": "read-workers",
+		"kind": "named",
+		"prompt": "Inspect read-many.ts. How many concurrent workers may the generated read_many code use? Does a single failed read force its siblings to fail? Reply only with JSON keys workers (integer) and failTogether (boolean).",
+		"expect": { "workers": 4, "failTogether": false }
+	},
+	{
+		"id": "lookup-limits",
+		"kind": "vague",
+		"prompt": "查 jev_lookup 参数校验，sources 最多几个？keys 最多几个？compare 最多几个字段？只按 JSON 返回，字段名为 sources、keys、compare，值均为整数。",
+		"expect": { "sources": 8, "keys": 25, "compare": 16 }
+	},
+	{
+		"id": "excerpt-cap",
+		"kind": "named",
+		"prompt": "From prefetch.ts, identify the maximum candidate file count, maximum file size in KiB, and maximum lines returned after a declaration when the requested budget is unlimited. Return JSON only with numeric keys files, kib, lines.",
+		"expect": { "files": 12, "kib": 200, "lines": 31 }
+	},
+	{
+		"id": "trace-bounds",
+		"kind": "vague",
+		"prompt": "For the source-level call graph tool, find the maximum number of matching files, number of definition sites retained per name, and maximum call-site limit in its input schema. Return only JSON with integer keys files, definitions, sites.",
+		"expect": { "files": 48, "definitions": 3, "sites": 24 }
+	},
+	{
+		"id": "log-clipping",
+		"kind": "vague",
+		"prompt": "阅读本地日志提取工具及其底层读取器，查出单行最多检查多少个字符、单条证据片段最多保留多少字符（省略号不计）、前后 context 最多允许几行。只返回 JSON，字段 scanChars、snippetChars、contextLines 为整数。",
+		"expect": { "scanChars": 65536, "snippetChars": 400, "contextLines": 4 }
+	}
+]

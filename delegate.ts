@@ -2,6 +2,7 @@ import { addAbortListener } from 'node:events'
 import type { ExtensionContext as PiExtensionContext } from '@earendil-works/pi-coding-agent'
 import type { AgentSession, ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
+import { recordCall } from './telemetry.ts'
 import { DELEGATE_TOOL, type Harness } from './types.ts'
 
 const TOOL_NAMES = ['read', 'grep', 'glob']
@@ -21,13 +22,6 @@ type Trigger = 'tool' | 'route'
 export type RoutedDelegate = (goal: string, ctx: PiExtensionContext) => Promise<string | null>
 
 export function registerDelegate(pi: ExtensionAPI, h: Harness, modelSpec: string): RoutedDelegate {
-	let prepared: { goal: string; cwd: string; result: Promise<string | null> } | undefined
-	pi.on('message_start', ({ message }) => {
-		if (message.role === 'user') prepared = undefined
-	})
-	pi.on('agent_end', () => {
-		prepared = undefined
-	})
 	const z = pi.zod
 	pi.registerTool({
 		name: DELEGATE_TOOL,
@@ -40,13 +34,11 @@ export function registerDelegate(pi: ExtensionAPI, h: Harness, modelSpec: string
 			executeDelegate(pi, h, modelSpec, goal, ctx, 'tool', signal)
 	})
 	return (goal, ctx) => {
-		// OMP can replay startup hooks before accepting the user message.
-		if (prepared?.goal === goal && prepared.cwd === ctx.cwd) return prepared.result
 		const started = performance.now()
 		const budget = AbortSignal.timeout(h.config.delegateBudgetMs)
 		const signal = ctx.signal ? AbortSignal.any([budget, ctx.signal]) : budget
 		// SAFETY: this callback is only registered on OMP and receives its extension context.
-		const result = executeDelegate(
+		return executeDelegate(
 			pi,
 			h,
 			modelSpec,
@@ -55,7 +47,6 @@ export function registerDelegate(pi: ExtensionAPI, h: Harness, modelSpec: string
 			'route',
 			signal
 		)
-		const findings = withinBudget(result, signal)
 			.then(({ content }) => content[0]?.text ?? null)
 			.catch((err: unknown) => {
 				let reason = 'failed'
@@ -65,6 +56,7 @@ export function registerDelegate(pi: ExtensionAPI, h: Harness, modelSpec: string
 					what: 'delegate',
 					sessionId: ctx.sessionManager.getSessionId(),
 					trigger: 'route',
+					tracked: true,
 					model: modelSpec,
 					ms: Math.round(performance.now() - started),
 					reason,
@@ -72,12 +64,10 @@ export function registerDelegate(pi: ExtensionAPI, h: Harness, modelSpec: string
 				})
 				return null
 			})
-		prepared = { goal, cwd: ctx.cwd, result: findings }
-		return findings
 	}
 }
 
-async function withinBudget<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+export async function withinBudget<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 	const { promise: deadline, reject } = Promise.withResolvers<never>()
 	const listener = addAbortListener(signal, () => reject(signal.reason))
 	try {
@@ -97,6 +87,32 @@ async function executeDelegate(
 	signal?: AbortSignal
 ) {
 	if (h.config.mode !== 'on') throw new Error('Jev delegation requires /jev-harness on.')
+	const sessionId = ctx.sessionManager.getSessionId()
+	const scope = h.telemetry?.scope(sessionId)
+	const started = performance.now()
+	const tracked = trigger === 'route'
+	try {
+		const work = investigate(pi, h, modelSpec, goal, ctx, trigger, sessionId, signal)
+		const result = await (tracked && signal ? withinBudget(work, signal) : work)
+		const { ms, tokens, assistantMessages } = result.details
+		recordCall(scope, 'delegate', ms, true, { tracked, assistantMessages }, tokens.total)
+		return result
+	} catch (err) {
+		recordCall(scope, 'delegate', Math.round(performance.now() - started), false, { tracked })
+		throw err
+	}
+}
+
+async function investigate(
+	pi: ExtensionAPI,
+	h: Harness,
+	modelSpec: string,
+	goal: string,
+	ctx: DelegateContext,
+	trigger: Trigger,
+	sessionId: string,
+	signal?: AbortSignal
+) {
 	const model = ctx.models.resolve(modelSpec)
 	if (!model || `${model.provider}/${model.id}` !== modelSpec) {
 		throw new Error(`Jev delegate model is unavailable: ${modelSpec}`)
@@ -132,7 +148,6 @@ async function executeDelegate(
 		toolNames,
 		restrictToolNames: true
 	})
-	const sessionId = ctx.sessionManager.getSessionId()
 	return runDelegate(h, session, modelSpec, goal, stop, { started, trigger, sessionId })
 }
 
@@ -168,8 +183,9 @@ async function runDelegate(
 			throw new Error('Jev delegate returned a tool request as text instead of findings.')
 		}
 		const { tokens, assistantMessages } = session.getSessionStats()
+		h.stats.delegateTokens += tokens.total
 		const details = { model, tools, ms: Date.now() - started, tokens, assistantMessages }
-		h.log({ what: 'delegate', sessionId, trigger, ...details })
+		h.log({ what: 'delegate', sessionId, trigger, tracked: trigger === 'route', ...details })
 		return { content: [{ type: 'text' as const, text }], details }
 	} finally {
 		stop.removeEventListener('abort', cancel)

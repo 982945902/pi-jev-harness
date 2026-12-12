@@ -1,17 +1,7 @@
-/**
- * jev-harness: let TypeSafe's Jev do the reasoning around tool calls so the main model does not have to.
- *
- * 1. route     before_agent_start: Jev picks the kind of turn and which tools it will need; the rest are hidden for the turn
- * 2. prefetch  before_agent_start: code finds candidate files from terms in the prompt, Jev picks which to read, they are injected
- * 3. trim      tool_result: Jev judges whether the output matters; irrelevant or repetitive output is cut before the model sees it
- * 4. loop      tool_call: repeated calls are checked with Jev and blocked with a reason when it says the agent is stuck
- * 5. guard     tool_call: risk and secrets, in the same request as loop control; destructive calls prompt or block
- *
- * All questions and thresholds live in jev.ts. Every Jev call is logged to ~/.jev-harness/log.jsonl.
- */
-import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
+/** Explicit OMP tools and optional turn hooks shared with Pi. */
+import { appendFileSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
 	createGrepTool,
 	type ExtensionAPI,
@@ -19,59 +9,39 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import type { ExtensionAPI as OmpExtensionAPI } from '@oh-my-pi/pi-coding-agent'
 
+import { registerBatch } from './batch.ts'
+import { loadConfig } from './config.ts'
 import { registerDelegate, type RoutedDelegate } from './delegate.ts'
+import { registerDiff } from './diff.ts'
 import { registerToolDiscovery } from './discover.ts'
+import { diagnose } from './doctor.ts'
+import { Evaluation } from './evaluation.ts'
 import { registerExecutor } from './execute.ts'
+import { registerExtract } from './extract.ts'
 import { registerJevGrep } from './grep.ts'
 import { ask } from './jev.ts'
 import { registerReadMany } from './read-many.ts'
-import { onBeforeAgentStart } from './route.ts'
+import { registerRouting } from './route.ts'
+import { registerSearch } from './search.ts'
+import { JevTelemetry, recordCall } from './telemetry.ts'
+import { registerTimeline } from './timeline.ts'
 import { onToolCall, onToolResult } from './tools.ts'
-import { active, type Config, type Harness, type Stats } from './types.ts'
+import { registerTrace } from './trace.ts'
+import { Stats, type Config, type Harness } from './types.ts'
+import { registerVerify } from './verify.ts'
 
-const DEFAULTS: Config = {
-	mode: 'on',
-	route: false,
-	prefetch: true,
-	trim: true,
-	loop: true,
-	guard: true,
-	prefetchFiles: 2,
-	prefetchLines: 120,
-	prefetchBudgetMs: 1200,
-	delegateBudgetMs: 12_000,
-	trimMinChars: 6000,
-	keepHeadChars: 2000,
-	timeoutMs: 3000,
-	showStatus: true
-}
+const BENCH_LOG = process.env.PI_JEV_BENCH_LOG
 
-const CONFIG_FILE = join(homedir(), '.pi', 'agent', 'jev-harness.json')
-
-const LOG_DIR = join(homedir(), '.jev-harness')
+const LOG_FILE = BENCH_LOG || join(homedir(), '.jev-harness', 'log.jsonl')
 
 const PRICE_PER_MTOK = 0.042
 
 const ROUTE_OVERRIDE = process.env.PI_JEV_ROUTE_STRATEGY
 
-function loadConfig(): Config {
-	try {
-		// SAFETY: the user's own settings file; unknown keys are harmless and missing ones fall back to DEFAULTS.
-		const fromFile = JSON.parse(readFileSync(CONFIG_FILE, 'utf8')) as Partial<Config>
-		return { ...DEFAULTS, ...fromFile }
-	} catch {
-		// No config file, or an unreadable one: run with defaults.
-		return { ...DEFAULTS }
-	}
-}
-
 function log(entry: Record<string, unknown>): void {
 	try {
-		mkdirSync(LOG_DIR, { recursive: true })
-		appendFileSync(
-			join(LOG_DIR, 'log.jsonl'),
-			`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`
-		)
+		mkdirSync(dirname(LOG_FILE), { recursive: true })
+		appendFileSync(LOG_FILE, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`)
 	} catch {
 		// Logging must never break a turn.
 	}
@@ -84,7 +54,9 @@ function report(h: Harness, ctx: ExtensionContext): void {
 	const cost = ((s.jevTokens / 1e6) * PRICE_PER_MTOK).toFixed(4)
 	ctx.ui.notify(
 		[
-			`jev-harness ${h.config.mode} · ${s.turns} turns seen, ${s.prefetched} files pre-fetched, ${s.prefetchSkipped} turns skipped (named file), ${s.toolsHidden} tool schemas hidden`,
+			`jev-harness ${h.toolsOnly ? 'tools' : h.config.mode} · ${s.turns} turns, ${s.replays} startup replays reused, ${s.routeAbstained} weak routes skipped, ${s.routeTimeouts} route timeouts, ${s.toolsHidden} tool schemas hidden`,
+			`prefetch: ${s.prefetched} files delivered, ${s.prefetchSkipped} named files skipped, ${s.prefetchTimeouts} budget expirations`,
+			`${s.contextHits} turns reused prior context, ${s.adaptiveSkips} automatic stages skipped · /jev-harness eval for actual task usage`,
 			`${s.trimmed} results trimmed (~${saved.toLocaleString()} model tokens saved), ${s.loopsCaught} loops caught, guard asked ${s.guardAsked} blocked ${s.guardBlocked}`,
 			`jev: ${s.jevCalls} successful calls, ${avg}ms avg, ${s.jevTokens.toLocaleString()} tokens ($${cost}), ${s.errors} errors · log ~/.jev-harness/log.jsonl`
 		].join('\n'),
@@ -92,15 +64,16 @@ function report(h: Harness, ctx: ExtensionContext): void {
 	)
 }
 
-function createJevClient(config: Config, stats: Stats): Harness['jev'] {
+function createJevClient(config: Config, stats: Stats, telemetry: JevTelemetry): Harness['jev'] {
 	return async (what, state, questions, ctx, options) => {
 		const started = performance.now()
 		const signal = options?.signal ?? ctx.signal
 		const metrics = {
-			sessionId: ctx.sessionManager.getSessionId(),
 			...options?.metrics,
+			sessionId: ctx.sessionManager.getSessionId(),
 			questions: Object.keys(questions).length
 		}
+		const scope = telemetry.scope(metrics.sessionId)
 		try {
 			const result = await ask(state, questions, {
 				timeoutMs: config.timeoutMs,
@@ -113,13 +86,16 @@ function createJevClient(config: Config, stats: Stats): Harness['jev'] {
 			stats.jevMs += result.ms
 			stats.jevTokens += result.inputTokens
 			log({ what, ...metrics, ms: result.ms, tokens: result.inputTokens, answers: result.answers })
+			recordCall(scope, what, result.ms, true, metrics, result.inputTokens)
 			return result
 		} catch (err) {
 			stats.errors++
+			const ms = Math.round(performance.now() - started)
+			recordCall(scope, what, ms, false, metrics)
 			log({
 				what,
 				...metrics,
-				ms: Math.round(performance.now() - started),
+				ms,
 				errorName: err instanceof Error ? err.name : 'UnknownError',
 				error: err instanceof Error ? err.message : String(err)
 			})
@@ -130,36 +106,35 @@ function createJevClient(config: Config, stats: Stats): Harness['jev'] {
 
 function createHarness(): Harness {
 	const config = loadConfig()
-	const stats: Stats = {
-		jevCalls: 0,
-		jevMs: 0,
-		jevTokens: 0,
-		errors: 0,
-		turns: 0,
-		prefetchSkipped: 0,
-		toolsHidden: 0,
-		prefetched: 0,
-		trimmed: 0,
-		charsSaved: 0,
-		loopsCaught: 0,
-		guardAsked: 0,
-		guardBlocked: 0
-	}
+	const stats = new Stats()
+	const telemetry = new JevTelemetry()
 	const h: Harness = {
 		config,
+		telemetry,
 		stats,
 		task: '',
 		allTools: null,
 		recent: [],
-		sent: new Set(),
+		sent: new Map(),
 		loopChecked: false,
 		status: (ctx, text) => {
 			if (ctx.hasUI && config.showStatus) ctx.ui.setStatus('jev-harness', text)
 		},
 		log,
-		jev: createJevClient(config, stats)
+		jev: createJevClient(config, stats, telemetry)
 	}
 	return h
+}
+
+function registerPointTools(omp: OmpExtensionAPI, h: Harness) {
+	registerToolDiscovery(omp, h)
+	registerSearch(omp, h)
+	registerExtract(omp, h)
+	registerVerify(omp, h)
+	registerDiff(omp, h)
+	registerTimeline(omp, h)
+	registerTrace(omp, h)
+	registerJevGrep(omp, h, createGrepTool)
 }
 
 export default function (pi: ExtensionAPI) {
@@ -171,55 +146,109 @@ export default function (pi: ExtensionAPI) {
 	const delegate: RoutedDelegate | undefined =
 		delegateModel && omp ? registerDelegate(omp, h, delegateModel) : undefined
 	if (omp) {
-		registerToolDiscovery(omp, h)
-		registerJevGrep(omp, h, createGrepTool)
+		registerPointTools(omp, h)
 		const executorModel =
 			process.env.PI_JEV_EXECUTOR_MODEL?.trim() || h.config.executorModel || '@smol'
 		registerExecutor(omp, h, executorModel)
 	}
 
-	pi.on('session_start', (_event, ctx) => {
-		Object.assign(h.config, loadConfig())
+	function configure() {
+		h.toolsOnly = false
+		const next = loadConfig()
+		for (const key of Object.keys(h.config)) {
+			if (!Object.hasOwn(next, key)) Reflect.deleteProperty(h.config, key)
+		}
+		Object.assign(h.config, next)
 		if (ROUTE_OVERRIDE === 'off') h.config.route = false
 		if (ROUTE_OVERRIDE === 'compact' || ROUTE_OVERRIDE === 'full') {
 			h.config.route = true
 			h.config.routeStrategy = ROUTE_OVERRIDE
 		}
-		h.sent.clear()
-		h.status(ctx, active(h) ? `jev-harness ${h.config.mode}` : undefined)
+		if (delegateModel) h.config.delegateModel = delegateModel
+	}
+
+	pi.on('session_start', (_event, ctx) => {
+		configure()
+		configureTelemetry(h, !!omp)
+		h.status(ctx, h.config.mode === 'off' ? undefined : `jev-harness ${h.config.mode}`)
 	})
 
-	pi.on('before_agent_start', (event, ctx) =>
-		onBeforeAgentStart(
-			h,
-			pi,
-			event,
-			ctx,
-			delegate,
-			h.config.routeStrategy ?? (omp ? 'compact' : 'full')
-		)
-	)
+	pi.on('session_shutdown', () => h.telemetry?.close())
+	const evaluation = new Evaluation(h, BENCH_LOG ? undefined : LOG_FILE, delegateModel)
+	const resetSession = registerRouting(h, pi, delegate, omp ? 'omp' : 'pi', evaluation)
+	if (omp) {
+		omp.on('session_clear', resetSession)
+		omp.on('session_switch', resetSession)
+		omp.on('session_branch', resetSession)
+	}
 
-	pi.on('agent_end', () => {
-		if (!h.allTools) return
-		pi.setActiveTools(h.allTools)
-		h.allTools = null
+	const expand = omp && registerBatch(omp, h)
+	pi.on('tool_call', (event, ctx) => {
+		if (event.toolName === 'eval') {
+			const batch = expand?.(event.input)
+			if (batch) return batch
+		}
+		return onToolCall(h, event, ctx)
 	})
-
-	pi.on('tool_call', (event, ctx) => onToolCall(h, event, ctx))
 	if (omp) registerReadMany(omp, () => h.config.mode === 'on')
 
 	pi.on('tool_result', (event, ctx) => onToolResult(h, event, ctx))
 
+	registerControls(pi, h, evaluation, configure, resetSession, { omp: !!omp, delegate: !!delegate })
+}
+
+function configureTelemetry(h: Harness, omp: boolean) {
+	// Bench workers must not write test turns to the desktop collector.
+	if (!BENCH_LOG || process.env.AGENT_TELEMETRY_ENDPOINT) {
+		h.telemetry?.configure(h.config, omp ? 'omp' : 'pi', h.toolsOnly)
+	}
+}
+
+function registerControls(
+	pi: ExtensionAPI,
+	h: Harness,
+	evaluation: Evaluation,
+	configure: () => void,
+	resetSession: () => void | Promise<void>,
+	host: { omp: boolean; delegate: boolean }
+) {
 	pi.registerCommand('jev-harness', {
-		description: 'jev-harness: on | log | off | stats',
+		description:
+			'jev-harness: doctor [--probe] | tools | on | log | off | stats | eval | pass | fail',
 		handler: async (args, ctx) => {
 			const mode = (args ?? '').trim()
-			if (mode !== 'on' && mode !== 'log' && mode !== 'off') {
+			if (mode === 'doctor' || mode === 'doctor --probe') {
+				const info = await diagnose(pi, h.config, {
+					...host,
+					toolsOnly: !!h.toolsOnly,
+					probe: mode === 'doctor --probe',
+					signal: ctx.signal
+				})
+				ctx.ui.notify(info, 'info')
+				return
+			}
+			if (mode === 'eval' || mode === 'pass' || mode === 'fail') {
+				ctx.ui.notify(mode === 'eval' ? evaluation.report() : evaluation.rate(mode), 'info')
+				return
+			}
+			if (mode !== 'tools' && mode !== 'on' && mode !== 'log' && mode !== 'off') {
 				report(h, ctx)
 				return
 			}
-			h.config.mode = mode
+			await Promise.resolve(resetSession())
+			configure()
+			if (mode === 'tools') {
+				h.toolsOnly = true
+				Object.assign(h.config, {
+					mode: 'on',
+					route: false,
+					autoDelegate: false,
+					prefetch: false,
+					reuseContext: false,
+					trim: false
+				})
+			} else h.config.mode = mode
+			configureTelemetry(h, host.omp)
 			h.status(ctx, mode === 'off' ? undefined : `jev-harness ${mode}`)
 			ctx.ui.notify(`jev-harness ${mode}`, 'info')
 		}
