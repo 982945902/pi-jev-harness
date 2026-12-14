@@ -35,15 +35,45 @@ export function inventory(ctx: ExtensionContext) {
 	return families.filter((f) => models.some((m) => m.provider === 'foldport' && m.id === groups[f]))
 }
 
+export function combinations(ctx: ExtensionContext, fixed: Partial<Target>) {
+	const models = ctx.models.list()
+	const tokens = ctx.getContextUsage()?.tokens ?? 0
+	const currentId = ctx.models.current()?.id
+	const targets: Target[] = []
+	for (const model of families) {
+		if (fixed.model && fixed.model !== model) continue
+		const m = models.find((item) => item.provider === 'foldport' && item.id === groups[model])
+		if (!m || (m.id !== currentId && (!m.contextWindow || tokens + 4096 > m.contextWindow)))
+			continue
+		for (const effort of levels) {
+			if (fixed.effort && fixed.effort !== effort) continue
+			if (m.thinking?.efforts?.some((e) => String(e) === effort)) targets.push({ model, effort })
+		}
+	}
+	return targets
+}
+
 export function usage(ctx: ExtensionContext) {
-	const entry = ctx.sessionManager
-		.getBranch()
-		.findLast((e) => e.type === 'message' && e.message.role === 'assistant')
+	const branch = ctx.sessionManager.getBranch()
+	const entry = branch.findLast((e) => e.type === 'message' && e.message.role === 'assistant')
 	if (entry?.type === 'message' && entry.message.role === 'assistant') {
 		const u = entry.message.usage
-		return { input: u.input + u.cacheWrite, cached: u.cacheRead }
+		return {
+			input: u.input + u.cacheWrite,
+			cached: u.cacheRead,
+			output: u.output ?? 0,
+			cold: false
+		}
 	}
-	return { input: 0, cached: 0 }
+	return {
+		input: 0,
+		cached: 0,
+		output: 0,
+		// A fresh host can already count thousands of system and tool tokens.
+		cold: !branch.some(
+			(e) => e.type === 'message' || e.type === 'compaction' || e.type === 'branch_summary'
+		)
+	}
 }
 
 function snapshot(value: unknown): Snapshot | undefined {

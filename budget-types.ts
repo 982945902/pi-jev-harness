@@ -25,8 +25,20 @@ export type Preferences = {
 	resume?: Mode | undefined
 }
 
+export type Progress = {
+	completed: number
+	since: number
+	calls: number
+	errors: number
+	reads: number
+	edits: number
+	actions: string[]
+	trigger: string
+}
+
 export type Signals = {
-	level: Level
+	review?: number
+	recommended: Target
 	gain: number
 	risk: number
 	continuation: number

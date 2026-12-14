@@ -1,6 +1,7 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import { command, prefix } from './budget-commands.ts'
+import { decide, record, type Decision, type Input, type ReviewContext } from './budget-decision.ts'
 import {
 	apply,
 	current,
@@ -13,16 +14,11 @@ import {
 	type BudgetState,
 	type Snapshot
 } from './budget-host.ts'
-import { judgeBudget } from './budget-judge.ts'
-import { chooseBudget, isContinuation } from './budget-policy.ts'
-import { levels, type Preferences, type Signals, type Target } from './budget-types.ts'
+import { ProgressTracker } from './budget-progress.ts'
+import type { Preferences, Progress, Target } from './budget-types.ts'
 import type { Harness } from './types.ts'
 
 const defaults: Preferences = { mode: 'off', policy: 'balanced', lock: {} }
-
-type Decision = { target: Target; reason: string; signals?: Signals; ms?: number; tokens?: number }
-
-type Input = { text: string; once?: Partial<Target> | undefined }
 
 function label(t?: Partial<Target>) {
 	return t ? [t.model, t.effort].filter(Boolean).join(' ') : ''
@@ -30,104 +26,6 @@ function label(t?: Partial<Target>) {
 
 function enabled(h: Harness) {
 	return !h.toolsOnly && h.config.mode === 'on'
-}
-
-async function decide(
-	ctx: ExtensionContext,
-	prefs: Preferences,
-	before: Snapshot,
-	input: Input,
-	signal: AbortSignal
-): Promise<Decision> {
-	const fixed = { ...(prefs.mode === 'auto' ? prefs.lock : {}), ...input.once }
-	const target = { model: fixed.model ?? before.model, effort: fixed.effort ?? before.effort }
-	if (input.once || (fixed.model && fixed.effort))
-		return { target, reason: input.once ? 'once' : 'lock' }
-	if (isContinuation(input.text)) return { target, reason: 'continuation' }
-	const started = performance.now()
-	try {
-		const verdict = await judgeBudget(input.text, signal)
-		return {
-			...chooseBudget(
-				before,
-				{ ...prefs, lock: fixed },
-				verdict.signals,
-				inventory(ctx),
-				usage(ctx)
-			),
-			...verdict
-		}
-	} catch {
-		return { target, reason: 'unavailable', ms: Math.round(performance.now() - started) }
-	}
-}
-
-const family = { luna: 1, terra: 2, sol: 3, astra: 4 }
-
-function signalMetrics(s: Signals | undefined) {
-	if (!s) return {}
-	return {
-		difficulty: levels.indexOf(s.level) + 1,
-		risk: s.risk,
-		gain: s.gain,
-		context: s.context,
-		continuation: s.continuation,
-		rounds: { one: 1, few: 3, several: 10, many: 16 }[s.rounds]
-	}
-}
-
-function record(
-	h: Harness,
-	ctx: ExtensionContext,
-	before: Snapshot,
-	prefs: Preferences,
-	d: Decision,
-	applied: boolean
-) {
-	const model = d.target.model !== before.model
-	const effort = d.target.effort !== before.effort
-	let action = effort ? 'effort' : 'hold'
-	if (model) action = 'model'
-	const { input, cached } = usage(ctx)
-	const data = {
-		mode: prefs.mode,
-		policy: prefs.policy,
-		action,
-		applied,
-		reason: d.reason,
-		model: before.model,
-		effort: before.effort,
-		selected_model: d.target.model,
-		selected_effort: d.target.effort,
-		cache_read: cached,
-		input_tokens: input,
-		judge_ms: d.ms ?? 0,
-		judge_tokens: d.tokens ?? 0,
-		...d.signals
-	}
-	const sessionId = ctx.sessionManager.getSessionId()
-	h.log({ what: 'budget', sessionId, ...data })
-	const metrics = {
-		shadow: prefs.mode === 'shadow',
-		applied,
-		model_change: model,
-		effort_change: effort,
-		cache_protected: d.reason.startsWith('cache'),
-		effort_first: d.reason === 'effort-first',
-		fallback: d.reason === 'unavailable' || d.reason === 'apply-failed',
-		manual: d.reason === 'lock' || d.reason === 'once',
-		current_model: family[before.model],
-		selected_model: family[d.target.model],
-		current_effort: levels.indexOf(before.effort) + 1,
-		selected_effort: levels.indexOf(d.target.effort) + 1,
-		cache_read: cached,
-		input_tokens: input,
-		judge_ms: data.judge_ms,
-		judge_tokens: data.judge_tokens,
-		...signalMetrics(d.signals)
-	}
-	const scope = h.telemetry?.scope(sessionId)
-	scope?.client.event('experimental.jev.budget_decision', metrics, scope.ids)
 }
 
 class Controller {
@@ -140,6 +38,18 @@ class Controller {
 	last = ''
 	busy = false
 	report: (() => void) | undefined
+	tracker: ProgressTracker | undefined
+	interval = 0
+	previous: Target['model'] | undefined
+	cooldown = 0
+
+	stopReview() {
+		this.abort.abort()
+		this.abort = new AbortController()
+		this.tracker = undefined
+		this.interval = 0
+		this.pending = undefined
+	}
 
 	constructor(pi: BudgetApi, h: Harness) {
 		this.pi = pi
@@ -147,8 +57,9 @@ class Controller {
 	}
 
 	reset(ctx: ExtensionContext) {
-		this.abort.abort()
-		this.abort = new AbortController()
+		this.stopReview()
+		this.previous = undefined
+		this.cooldown = 0
 		this.busy = false
 		this.pending = undefined
 		this.prepared = undefined
@@ -184,7 +95,10 @@ class Controller {
 				this.show(ctx),
 				`Current ${label(before) || 'unsupported'} · Judge openrouter/~typesafe/jev-latest`,
 				`Lock ${label(prefs.lock) || 'none'} · Once ${label(prefs.once) || 'none'}`,
-				this.last
+				this.last,
+				this.tracker
+					? `Round ${this.tracker.progress.completed} · next review ${this.interval ? this.interval - this.tracker.progress.since + ' steps' : 'events only'} · cooldown ${this.cooldown}`
+					: ''
 			]
 			return ctx.ui.notify(overview.filter(Boolean).join('\n'), 'info')
 		}
@@ -216,7 +130,8 @@ class Controller {
 				expected: now,
 				baseline: next.mode === 'auto' ? (!changed && baseline) || now : undefined
 			}
-			this.pending = undefined
+			this.stopReview()
+			this.previous = undefined
 			this.prepared = undefined
 			saveState(this.pi, this.state)
 			ctx.ui.notify(
@@ -258,46 +173,79 @@ class Controller {
 		return (this.prepared ??= this.route(this.pending, ctx))
 	}
 
-	async route(input: Input, ctx: ExtensionContext) {
+	async route(input: Input, ctx: ExtensionContext, progress?: Progress) {
 		const before = current(this.pi, ctx)
 		if (!before) return
 		const state = this.state
 		const { prefs, expected } = state
 		if (expected && !same(expected, before) && (prefs.mode === 'auto' || input.once)) {
+			this.stopReview()
 			this.state = { prefs: { ...defaults, policy: prefs.policy } }
 			saveState(this.pi, this.state)
 			this.show(ctx)
 			return ctx.ui.notify('Native model or thinking changed. Budget paused.', 'info')
 		}
 		const signal = this.abort.signal
-		const d = await decide(ctx, prefs, before, input, signal)
+		const model = ctx.models.current()
+		const cacheSafe = [model?.compatConfig, model?.compat].some(
+			(compat) =>
+				compat &&
+				'supportsConfigurationUpdate' in compat &&
+				compat.supportsConfigurationUpdate === true
+		)
+		const review: ReviewContext = {
+			meter: this.tracker?.meter ?? usage(ctx),
+			progress,
+			cacheSafe,
+			previous: this.previous,
+			cooldown: this.cooldown
+		}
+		const session = ctx.sessionManager.getSessionId()
+		const d = await decide(ctx, prefs, before, input, signal, review)
 		if (
 			signal.aborted ||
 			state !== this.state ||
 			input !== this.pending ||
+			!enabled(this.h) ||
+			session !== ctx.sessionManager.getSessionId() ||
+			(progress && ctx.hasPendingMessages()) ||
 			!same(current(this.pi, ctx), before)
 		)
 			return
-		const { target } = d
 		const manual = !!input.once || (prefs.mode === 'auto' && !!prefs.lock.effort)
-		const warm = usage(ctx).cached >= 8192
-		const compat = ctx.models.current()?.compat
+		const warm = review.meter.cached >= 8192
 		const unsafe =
 			warm &&
 			!manual &&
-			target.model === before.model &&
-			target.effort !== before.effort &&
-			!(compat && 'supportsConfigurationUpdate' in compat && compat.supportsConfigurationUpdate)
+			d.target.model === before.model &&
+			d.target.effort !== before.effort &&
+			!cacheSafe
 		if (unsafe) {
 			d.target = before
 			d.reason = 'cache-effort'
 		}
+		return this.commit(input, ctx, before, d, review)
+	}
+
+	async commit(
+		input: Input,
+		ctx: ExtensionContext,
+		before: Snapshot,
+		d: Decision,
+		review: ReviewContext
+	) {
+		const state = this.state
+		const { prefs } = state
+		const signal = this.abort.signal
+		const { target } = d
 		const active = !!input.once || prefs.mode === 'auto'
 		let applied = false
 		if (active) {
 			if (input.once) state.back = before
 			try {
-				applied = await apply(this.pi, ctx, before, { ...d.target, auto: false })
+				applied =
+					same(before, { ...d.target, auto: false }) ||
+					(await apply(this.pi, ctx, before, { ...d.target, auto: false }))
 			} catch {
 				applied = false
 			}
@@ -311,15 +259,39 @@ class Controller {
 			}
 			state.expected = current(this.pi, ctx)
 			if (input.once) delete prefs.once
-			saveState(this.pi, state)
+			if (!review.progress || target.model !== before.model || target.effort !== before.effort)
+				saveState(this.pi, state)
 		}
-		this.last = `${label(before)} → ${label(d.target)} · ${d.reason} · ${d.ms ?? 0}ms${d.signals ? ' · ' + JSON.stringify(d.signals) : ''}`
+		this.last = `${label(before)} → ${label(d.target)} · ${d.reason} · ${d.ms ?? 0}ms${d.http ? ` · HTTP ${d.http}` : ''}${d.confidence === undefined ? '' : ` · confidence ${d.confidence}`}${d.tokens ? ` · ${d.tokens} tokens` : ''}${d.signals ? ' · ' + JSON.stringify(d.signals) : ''}${d.top === undefined ? '' : ` · ${d.candidates} choices, top ${d.top}, gap ${d.gap?.toFixed(3)}, sum ${d.sum?.toFixed(3)}`}`
 		this.show(ctx)
-		this.report = () => record(this.h, ctx, before, prefs, d, applied)
+		this.previous = d.signals?.recommended.model
+		if (applied && target.model !== before.model) this.cooldown = 5
+		if (review.progress) record(this.h, ctx, before, prefs, d, applied, review)
+		else this.report = () => record(this.h, ctx, before, prefs, d, applied, review)
+		if (!d.signals || d.failure || d.reason === 'apply-failed') {
+			this.stopReview()
+			return
+		}
+		this.tracker ??= new ProgressTracker()
+		this.interval = d.signals.review ?? 0
+	}
+
+	async result(
+		event: { toolCallId: string; toolName: string; isError: boolean },
+		ctx: ExtensionContext
+	) {
+		const tracker = this.tracker
+		if (!tracker || !this.busy || !this.pending) return
+		const step = tracker.progress.completed
+		const progress = tracker.complete(event, this.interval)
+		if (step !== tracker.progress.completed && this.cooldown > 0) this.cooldown--
+		if (!progress || !enabled(this.h) || ctx.hasPendingMessages()) return
+		await this.route(this.pending, ctx, progress)
 	}
 
 	async finish(ctx: ExtensionContext) {
-		this.pending = undefined
+		this.stopReview()
+		this.report = undefined
 		this.prepared = undefined
 		this.busy = false
 		const { back, expected } = this.state
@@ -348,7 +320,8 @@ export function registerBudget(pi: BudgetApi, h: Harness) {
 	pi.on('session_branch', reset)
 	pi.on('session_tree', reset)
 	pi.on('session_clear', reset)
-	pi.on('session_shutdown', () => controller.abort.abort())
+	pi.on('session_shutdown', () => controller.stopReview())
+	pi.on('session_compact', () => controller.tracker?.interrupt('compact'))
 	pi.on('input', (e, ctx) => {
 		if (e.source !== 'extension' && !e.images?.length) return controller.input(e.text, ctx)
 	})
@@ -357,10 +330,20 @@ export function registerBudget(pi: BudgetApi, h: Harness) {
 	})
 	pi.on('agent_start', () => {
 		controller.busy = true
-		controller.pending = undefined
 	})
+	pi.on('message_end', ({ message }) => {
+		if (!controller.tracker || message.role !== 'assistant' || message.stopReason !== 'toolUse')
+			return
+		const u = message.usage
+		controller.tracker.begin(
+			message.content.flatMap((p) => (p.type === 'toolCall' ? [p.id] : [])),
+			{ input: u.input + u.cacheWrite, cached: u.cacheRead, output: u.output, cold: false }
+		)
+	})
+	pi.on('tool_result', (event, ctx) => controller.result(event, ctx))
 	pi.on('message_start', ({ message }) => {
 		if (message.role === 'user') {
+			if (!controller.report) controller.tracker?.interrupt('steering')
 			controller.report?.()
 			controller.report = undefined
 		}
