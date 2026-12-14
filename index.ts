@@ -10,6 +10,7 @@ import {
 import type { ExtensionAPI as OmpExtensionAPI } from '@oh-my-pi/pi-coding-agent'
 
 import { registerBatch } from './batch.ts'
+import { registerBudget } from './budget.ts'
 import { loadConfig } from './config.ts'
 import { registerDelegate, type RoutedDelegate } from './delegate.ts'
 import { registerDiff } from './diff.ts'
@@ -191,6 +192,7 @@ export default function (pi: ExtensionAPI) {
 		return onToolCall(h, event, ctx)
 	})
 	if (omp) registerReadMany(omp, () => h.config.mode === 'on')
+	if (omp) registerBudget(omp, h)
 
 	pi.on('tool_result', (event, ctx) => onToolResult(h, event, ctx))
 

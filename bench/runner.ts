@@ -172,7 +172,7 @@ type RunnerOptions = {
 	repo: string
 	model?: string
 	tools?: string
-	comparison?: { timeoutMs: number }
+	comparison?: { timeoutMs: number; effort?: 'low' | 'medium' | 'high' }
 }
 
 function cliArgs(options: RunnerOptions, prompt: Prompt, arm: Arm) {
@@ -194,7 +194,7 @@ function cliArgs(options: RunnerOptions, prompt: Prompt, arm: Arm) {
 		args.push(
 			'--no-context-files',
 			'--thinking',
-			'low',
+			options.comparison.effort ?? 'low',
 			'--tools',
 			arm === 'plain' ? native : `${native},jev_search`
 		)

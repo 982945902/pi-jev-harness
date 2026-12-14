@@ -5,6 +5,7 @@ import type { Evaluation } from './evaluation.ts'
 import { active, type Harness } from './types.ts'
 
 export type Session = {
+	host: 'omp' | 'pi'
 	h: Harness
 	pi: ExtensionAPI
 	memory: ContextMemory
@@ -12,11 +13,11 @@ export type Session = {
 }
 
 export function registerLifecycle(
-	{ h, pi, memory, evaluation }: Session,
-	host: 'omp' | 'pi',
+	session: Session,
 	reset: () => void | Promise<void>,
 	commitStartup: (ctx: ExtensionContext) => void
 ) {
+	const { host, h, pi, memory, evaluation } = session
 	const clearEvidence = () => {
 		memory.clear()
 		h.sent.clear()
@@ -28,23 +29,18 @@ export function registerLifecycle(
 		clearEvidence()
 		return reset()
 	}
+	const unsubscribe =
+		host === 'omp'
+			? pi.events?.on('agent-telemetry:run:v1', (event) => h.telemetry?.observeRun(event))
+			: undefined
 	pi.on('session_start', resetSession)
-	pi.on('session_shutdown', resetSession)
+	pi.on('session_shutdown', () => {
+		unsubscribe?.()
+		return resetSession()
+	})
 	pi.on('session_tree', resetSession)
 	pi.on('session_compact', clearEvidence)
-	pi.on('agent_start', (_event, ctx) => commitStartup(ctx))
-	pi.on('message_start', ({ message }, ctx) => {
-		if (message.role === 'user') commitStartup(ctx)
-	})
-	// Pi can retry after agent_end. OMP ends a loop while background work is still pending.
-	if (host === 'pi') pi.on('agent_settled', () => evaluation.finish())
-	pi.on('agent_end', (event) => {
-		if ('willContinue' in event && event.willContinue) return
-		if (host === 'omp') evaluation.finish()
-		return reset()
-	})
-	pi.on('message_end', (event) => evaluation.message(event))
-	pi.on('tool_execution_end', (event) => evaluation.tool(event.isError))
+	registerTurn(session, commitStartup, reset)
 	pi.on('tool_result', (event, ctx) => {
 		if (['edit', 'write', 'apply_patch', 'patch', 'delete', 'move'].includes(event.toolName)) {
 			clearEvidence()
@@ -63,4 +59,29 @@ export function registerLifecycle(
 			memory.observeRead(ctx.cwd, event.input, part.text)
 	})
 	return resetSession
+}
+
+function registerTurn(
+	{ host, h, pi, evaluation }: Session,
+	commitStartup: (ctx: ExtensionContext) => void,
+	reset: () => void | Promise<void>
+) {
+	pi.on('agent_start', (_event, ctx) => {
+		if (host === 'omp') h.telemetry?.enterLoop()
+		commitStartup(ctx)
+	})
+	pi.on('message_start', ({ message }, ctx) => {
+		if (message.role === 'user') commitStartup(ctx)
+	})
+	// Pi can retry after agent_end. OMP ends a loop while background work is still pending.
+	if (host === 'pi') pi.on('agent_settled', () => evaluation.finish())
+	pi.on('agent_end', (event) => {
+		const continuing = 'willContinue' in event && !!event.willContinue
+		if (host === 'omp') h.telemetry?.leaveLoop(continuing)
+		if (continuing) return
+		if (host === 'omp') evaluation.finish()
+		return reset()
+	})
+	pi.on('message_end', (event) => evaluation.message(event))
+	pi.on('tool_execution_end', (event) => evaluation.tool(event.isError))
 }

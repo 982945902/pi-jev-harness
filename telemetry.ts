@@ -28,11 +28,16 @@ const OPERATIONS = {
 
 const STOPS = { stop: true, length: true, toolUse: true, error: true, aborted: true }
 
-type Identity = { sessionId?: string; runId?: string }
+type Identity = { sessionId?: string; runId?: string; parentRunId?: string }
 
 type Client = {
 	event(
-		name: 'jev.call' | 'jev.task' | 'jev.rating' | 'experimental.jev.loop',
+		name:
+			| 'jev.call'
+			| 'jev.task'
+			| 'jev.rating'
+			| 'experimental.jev.loop'
+			| 'experimental.jev.budget_decision',
 		data: Record<string, string | number | boolean>,
 		ids: Identity
 	): boolean
@@ -94,7 +99,9 @@ function identity(sessionId: string): Identity {
 export class JevTelemetry {
 	#client: Client | undefined
 	#fingerprint: string | undefined
-	#current: Scope | undefined
+	#current: { task: Task; scope: Scope; accepted: boolean } | undefined
+	#parent: { sessionId: string; runId: string } | undefined
+	#inLoop = false
 	readonly #tasks = new WeakMap<Task, Scope>()
 	readonly #closing = new Set<Promise<void>>()
 	readonly #create: TelemetryFactory | undefined
@@ -131,28 +138,86 @@ export class JevTelemetry {
 	}
 
 	reset() {
+		this.#inLoop = false
+		this.#parent = undefined
 		this.#current = undefined
+	}
+
+	// A new agent_start without a pause interrupts the previous loop. If Jev runs
+	// before the publisher, the old end and the new start have not arrived yet.
+	enterLoop() {
+		if (this.#inLoop) this.#endRun()
+		this.#inLoop = true
+	}
+
+	leaveLoop(continuing: boolean) {
+		this.#inLoop = false
+		if (!continuing) this.#endRun()
+	}
+
+	#endRun() {
+		this.#parent = undefined
+		// Preserve a queued preparation and the task snapshots used by finish() and rate().
+		if (this.#current?.accepted) this.#current = undefined
+	}
+
+	discardPreparation() {
+		if (!this.#current?.accepted) this.#current = undefined
 	}
 
 	start(task: Task, sessionId: string) {
 		if (!this.#client) return
 		const ids = { ...identity(sessionId), runId: `jev.${task.id}` }
-		this.#current = { client: this.#client, ids }
-		this.#tasks.set(task, this.#current)
+		const scope = { client: this.#client, ids }
+		this.#current = { task, scope, accepted: false }
+		this.#tasks.set(task, scope)
+	}
+
+	accept(task: Task) {
+		if (this.#current?.task !== task) return
+		this.#current.accepted = true
+		this.#bindParent()
+	}
+
+	observeRun(event: unknown) {
+		if (!this.#client || !event || typeof event !== 'object') return
+		if (!('phase' in event && 'sessionId' in event && 'runId' in event)) return
+		const { phase, sessionId, runId } = event
+		if (typeof sessionId !== 'string' || !TOKEN.test(sessionId)) return
+		if (typeof runId !== 'string' || !TOKEN.test(runId)) return
+		if (phase === 'end') {
+			if (this.#parent?.sessionId !== sessionId || this.#parent.runId !== runId) return
+			this.leaveLoop(false)
+		} else if (phase === 'start') {
+			if (this.#current && this.#current.scope.ids.sessionId !== sessionId) return
+			this.#parent = { sessionId, runId }
+			this.#bindParent()
+		}
+	}
+
+	// Either extension can run first during agent_start. Never mutate a scope held by an in-flight call.
+	#bindParent() {
+		const current = this.#current
+		const parent = this.#parent
+		if (!current?.accepted || !parent) return
+		const { client, ids } = current.scope
+		if (ids.sessionId !== parent.sessionId || ids.parentRunId) return
+		current.scope = { client, ids: { ...ids, parentRunId: parent.runId } }
+		this.#tasks.set(current.task, current.scope)
 	}
 
 	scope(sessionId: string): Scope | undefined {
 		if (!this.#client) return
 		const ids = identity(sessionId)
-		if (this.#current && ids.sessionId && ids.sessionId === this.#current.ids.sessionId)
-			return this.#current
+		if (ids.sessionId && ids.sessionId === this.#current?.scope.ids.sessionId)
+			return this.#current.scope
 		return { client: this.#client, ids }
 	}
 
 	finish(task: Task) {
 		const scope = this.#tasks.get(task)
 		if (!scope) return
-		if (this.#current === scope) this.reset()
+		if (this.#current?.scope === scope) this.#current = undefined
 		const { route, prefetch, delegate } = task.trial.outcomes
 		scope.client.event(
 			'jev.task',
