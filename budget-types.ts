@@ -1,0 +1,35 @@
+export const groups = {
+	astra: 'group/6.3-astra',
+	sol: 'group/6.2-sol',
+	luna: 'group/6-luna',
+	terra: 'group/6.1-terra'
+} as const
+
+export const levels = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+
+export type Family = keyof typeof groups
+
+export type Level = (typeof levels)[number]
+
+export type Policy = 'economy' | 'balanced' | 'quality'
+
+export type Mode = 'off' | 'shadow' | 'auto'
+
+export type Target = { model: Family; effort: Level }
+
+export type Preferences = {
+	mode: Mode
+	policy: Policy
+	lock: Partial<Target>
+	once?: Partial<Target> | undefined
+	resume?: Mode | undefined
+}
+
+export type Signals = {
+	level: Level
+	gain: number
+	risk: number
+	continuation: number
+	context: number
+	rounds: 'one' | 'few' | 'several' | 'many'
+}

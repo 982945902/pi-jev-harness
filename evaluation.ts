@@ -183,8 +183,11 @@ export class Evaluation {
 		return !task.adaptive || this.policy.allows(task.trial, stage)
 	}
 
-	accept(task: Task) {
+	accept(task: Task, host: 'omp' | 'pi' = 'pi') {
+		// A queued user message can be accepted without ending the enclosing OMP run.
+		if (host === 'omp' && this.#current !== task) this.finish(task)
 		this.#current = task
+		this.#h.telemetry?.accept(task)
 		this.#latest = undefined
 		this.#h.stats.adaptiveSkips += Object.values(task.trial.outcomes).filter(
 			(o) => o === 'skip'
@@ -208,13 +211,14 @@ export class Evaluation {
 		if (isError) task.toolErrors++
 	}
 
-	finish() {
+	finish(next?: Task) {
 		const task = this.#current
 		if (!task) return
 		this.#current = undefined
-		task.ms = Math.round(performance.now() - task.ms)
-		task.jev = this.#h.stats.jevTokens - task.jev
-		task.delegate = this.#h.stats.delegateTokens - task.delegate
+		// The next preparation has already consumed tokens by the time it is accepted.
+		task.ms = Math.round((next?.ms ?? performance.now()) - task.ms)
+		task.jev = (next?.jev ?? this.#h.stats.jevTokens) - task.jev
+		task.delegate = (next?.delegate ?? this.#h.stats.delegateTokens) - task.delegate
 		this.#remember(task)
 		this.#latest = task
 		this.#h.log({ what: 'task', ...task })

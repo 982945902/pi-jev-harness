@@ -320,10 +320,10 @@ function contextualize(
 	}
 }
 
-function accept({ h, memory, evaluation }: Router, pending: Pending | undefined, cwd: string) {
-	const prepared = pending?.published
+function accept({ h, memory, evaluation, host }: Router, pending: Pending, cwd: string) {
+	const prepared = pending.published
 	if (!prepared || pending?.signal?.aborted || h.config.mode !== prepared.task.mode) return
-	evaluation.accept(prepared.task)
+	evaluation.accept(prepared.task, host)
 	if (h.config.mode !== 'on') return
 	const parts = prepared.prefetch?.parts ?? []
 	if (h.config.reuseContext && parts.length) memory.remember(cwd, prepared.terms, parts)
@@ -344,18 +344,18 @@ export function registerRouting(
 	evaluation = new Evaluation(h)
 ) {
 	const memory = new ContextMemory()
-	const router = { h, pi, delegate, memory, evaluation }
+	const router = { host, h, pi, delegate, memory, evaluation }
 	let pending: Pending | undefined
 	let scope: string | undefined
 	const reset = () => {
-		if (pending) h.telemetry?.reset()
+		if (pending) h.telemetry?.discardPreparation()
 		pending = undefined
 		if (!h.allTools) return
 		const original = h.allTools
 		h.allTools = null
 		return pi.setActiveTools(original)
 	}
-	const resetSession = registerLifecycle(router, host, reset, (ctx) => {
+	const resetSession = registerLifecycle(router, reset, (ctx) => {
 		if (!pending) return
 		accept(router, pending, ctx.cwd)
 		pending = undefined

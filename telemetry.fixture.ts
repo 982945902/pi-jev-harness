@@ -3,7 +3,7 @@ import { JevTelemetry, type TelemetryFactory } from './telemetry.ts'
 export type Observation = {
 	name: string
 	data: Record<string, number | boolean | string>
-	ids: { runId?: string; sessionId?: string }
+	ids: { runId?: string; sessionId?: string; parentRunId?: string }
 }
 
 export function observer(accept = true) {

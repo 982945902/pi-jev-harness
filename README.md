@@ -2,6 +2,18 @@
 
 Focused tools for OMP with optional [Pi](https://pi.dev) automation. The main model chooses when to search, extract, batch, join or verify evidence. Local operations need no model. [TypeSafe's Jev](https://typesafe.ai) can rank ambiguous candidates or judge a specific claim on request.
 
+## OMP budget router
+
+Opt in per main session with `/budget shadow` (observe) or `/budget auto` (apply). `/budget status` shows the current model, last recommendation and overrides. `/budget off` returns control to OMP. This feature starts off. It requires `/jev-harness on` and one of the private `foldport/group/` models `6.3-astra`, `6.2-sol`, `6-luna` or `6.1-terra` when registered. It leaves Pi, subagents and corporate models alone.
+
+- `/budget economy`, `/budget balanced` and `/budget quality` change preference without enabling automation. Automatic choices change effort first, in either direction. A later independent request at low or at the policy ceiling may switch models if the projected prefix cost allows it. The ceiling is xhigh except in quality mode, where it is max. The last assistant usage approximates the next input. If at least 8,192 tokens were cached and the provider lacks configuration updates, avoid automatic changes of effort on the same model. These checks cannot guarantee a provider cache hit.
+- `/budget lock sol`, `/budget lock medium`, `/budget sol high` and `/budget lock astra max` take control for the selected axes. Full locks skip classification. `/budget unlock` removes the lock. Native model or effort changes detected at the next input pause automatic routing. Session entries retain preferences and locks on resume. No global model or role settings are written.
+- `/budget once astra xhigh`, `/budget up`, `/budget down` apply to the next eligible task. `/budget cancel` clears a pending override. In auto mode, prefix a message with `@astra `, `@sol ` or `@max ` for a one-task override. Explicit switches can make a warm prompt cold. Overrides remain through background continuation and are restored at the final agent end.
+
+For standalone, text-only interactive and RPC inputs, this router sends the current message to local Magpie `http://127.0.0.1:3425/v1/systemone` with `openrouter/~typesafe/jev-latest`. That route forwards text to an external provider. Do not enable this on confidential inputs. Obvious credentials and inputs over 4,000 characters are skipped. The judge receives no prior messages or tool results. It has a 1.5-second deadline and no fallback provider. Failures and effort confidence below 0.5 keep the current effective selection subject to explicit overrides. Auto mode sets a concrete effort before native Auto Thinking. Shadow leaves native classification active. Other OMP Judge purposes are unchanged.
+
+`experimental.jev.budget_decision` separates proposed effort changes, model switches, cache protection and application. Model codes 1–4 denote Luna, Terra, Sol, Astra. Effort codes 1–5 denote low through max. Compare applied effort-only changes against unchanged-model controls separately from switches. Use provider usage and task quality to measure outcomes. A recommendation alone does not establish savings.
+
 ## Install
 
 ```
@@ -174,7 +186,9 @@ The footer shows the last Jev verdict. Every Jev call is logged with its answers
 
 On machines with the Agent Telemetry TypeScript SDK installed under `~/.local/share/agent-telemetry/current/`, Jev also enqueues metadata under `jev.native`. The original JSONL and its `jev` reader stay active. Compare these sources separately; adding them counts the same work twice. `/jev-harness off` stops new submissions. Benchmark workers stay out unless `AGENT_TELEMETRY_ENDPOINT` is explicitly set. Without the SDK Jev runs normally.
 
-`jev.call` records a gateway or delegate attempt, not whether the resulting route was used. `jev.task` reports the decision and task totals. `jev.rating` reports an explicit pass or fail. The run ID is the Jev task ID prefixed with `jev.`, never an inferred OMP run ID. `experimental.jev.loop` distinguishes repeated calls, a changed result (`progress`), a completed judgment and a loop block. Missing progress means the two results could not be compared. A changed result is a signal, not proof of task completion.
+`jev.call` records a gateway or delegate attempt. `jev.task` reports the decision and task totals. `jev.rating` reports an explicit pass or fail. `experimental.jev.loop` distinguishes repeated calls, a changed result (`progress`), a completed judgment and a loop block. Missing progress means the two results could not be compared. A changed result alone cannot establish task completion.
+
+Each accepted Jev task keeps its own `jev.<task ID>` run ID. With the OMP telemetry adapter enabled, join `jev.native.parent_run_id` to the `omp` event `run.started` by run ID and session ID. Multiple user messages in one OMP run can have distinct Jev task IDs. Automatic continuations keep the same parent. A later rating keeps the original task's IDs. Calls started before the task and its OMP parent are both known have no parent ID. Pi and hosts without a matching `agent-telemetry:run:v1` event also omit it. Do not infer links from timing or session ID alone.
 
 The native stream includes the loaded plugin version, a fingerprint of non-sensitive settings, available IDs and selected counters. It excludes messages, tool arguments, result content, error text, local comparison hashes and credentials. The SDK sends to loopback in the background. It may drop events when unavailable or full; tool execution does not wait for delivery.
 
@@ -416,6 +430,12 @@ kind: explore (1.00)  744ms 884 tok
 ```
 
 ## Benchmark
+
+Run `node bench/effort.ts <new-output.jsonl>` for a paid, read-only comparison on the 12 repository questions. This uses two concurrent Pi workers, isolated sessions and a temporary source snapshot. It requires Magpie's Codex aliases for GPT-6.3 Astra, GPT-6.2 Sol and GPT-6 Luna. Each task rotates the order of four runs. A fixes Astra high. B lowers effort on Astra using filename hints. C allows that reduction when Jev rates the task routine at 0.8 or above. D also selects Luna for explicit TypeScript filenames and Sol for other routine lookups. C and D reuse the same classification and each includes its estimated overhead. Unavailable judgments retain Astra high. No model changes during a task.
+
+For a separate fixed Sol medium control (E), run `node bench/effort.ts <another-new-output.jsonl> --sol-only`. This skips Jev. Check that the revision matches before comparing results. A separate run can have different cache conditions.
+
+Compare exact passes, failed cases, time and total USD per correct answer. USD estimates use standard short-context token prices, not subscription billing. The benchmark does not configure your agent or simulate a live switch on a warm history.
 
 Compare plain Pi and the harness with the same prompts, model and available tools. The bundled harness tasks cover output handling, adaptive routing and Chinese context questions. Run from this repository with a configured Pi model and Jev client.
 
