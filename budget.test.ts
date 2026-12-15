@@ -1,125 +1,7 @@
 import assert from 'node:assert/strict'
-import test, { type TestContext } from 'node:test'
+import test from 'node:test'
 
-import type { BudgetApi } from './budget-host.ts'
-import { levels } from './budget-types.ts'
-import { registerBudget } from './budget.ts'
-import { testHarness } from './hooks.fixture.ts'
-import { observer } from './telemetry.fixture.ts'
-
-function host() {
-	const events = new Map<string, (event: unknown, ctx: unknown) => unknown>()
-	const logs: unknown[] = []
-	const notices: string[] = []
-	const h = testHarness([], {}, logs)
-	const recorder = observer()
-	h.telemetry = recorder.telemetry
-	h.telemetry.configure(h.config, 'omp')
-	const history: object[] = [{ type: 'message', message: { role: 'user' } }]
-	const efforts: readonly string[] = levels
-	const m = ['group/6.3-astra', 'group/6.2-sol', 'group/6-luna'].map((id) => ({
-		id,
-		provider: 'foldport',
-		contextWindow: 272000,
-		thinking: { efforts },
-		compat: { supportsConfigurationUpdate: true }
-	}))
-	const state = { model: m[0]!, effort: 'high', auto: true, fail: false, kind: 'main' }
-	const ctx = {
-		agent: {
-			get kind() {
-				return state.kind
-			}
-		},
-		models: { current: () => state.model, list: () => m },
-		sessionManager: { getSessionId: () => 'dev', getBranch: () => history },
-		isIdle: () => true,
-		hasPendingMessages: () => false,
-		getContextUsage: () => ({ tokens: 1024 }),
-		ui: { notify: (s: string) => notices.push(s) }
-	}
-	const pi = {
-		on: (name: string, handler: (e: unknown, ctx: unknown) => unknown) => events.set(name, handler),
-		registerCommand: (name: string, cmd: { handler: (e: unknown, ctx: unknown) => unknown }) =>
-			events.set(name, cmd.handler),
-		getThinkingLevel: () => state.effort,
-		setThinkingLevel: (v: string) => {
-			state.auto = v === 'auto'
-			state.effort = state.auto ? 'high' : v
-			history.push({ type: 'thinking_level_change', configured: v })
-		},
-		setModel: async (next: typeof state.model) => {
-			if (state.fail) return false
-			state.model = next
-			return true
-		},
-		appendEntry: (customType: string, data: unknown) =>
-			history.push({ type: 'custom', customType, data: structuredClone(data) })
-	}
-	// SAFETY: the handlers are invoked below with the event contexts each hook requires.
-	registerBudget(pi as BudgetApi, h)
-	return { events, state, history, notices, h, logs, recorder, pi, ctx }
-}
-
-function fixture(t: TestContext) {
-	const { events, state, history, notices, h, logs, recorder, pi, ctx } = host()
-	const confidence = { value: 0.9, review: 'end' }
-	const menus: string[][] = []
-	const judge = t.mock.method(globalThis, 'fetch', (_: unknown, opts: RequestInit) => {
-		const ids = Object.keys(JSON.parse(String(opts.body)).questions.target.criteria)
-		menus.push(ids)
-		const choice = ids.includes('luna_low') ? 'luna_low' : ids[0]!
-		const winning = ids.length === 2 ? 0.6 : 0.44
-		const probabilities = Object.fromEntries(
-			ids.map((id) => [id, id === choice ? winning : (1 - winning) / (ids.length - 1)])
-		)
-		return Promise.resolve(
-			Response.json({
-				model: 'typesafe/jev-1.14',
-				usage: { input_tokens: 50 },
-				answers: {
-					target: { type: 'choice', confidence: confidence.value, choice, probabilities },
-					rounds: { type: 'choice', confidence: 0.9, choice: 'one' },
-					next_review_steps: { type: 'choice', confidence: 0.9, choice: confidence.review },
-					...Object.fromEntries(
-						['gain', 'risk', 'context', 'continuation'].map((k) => [k, { type: 'noul', noul: 0 }])
-					)
-				}
-			})
-		)
-	})
-	const emit = (name: string, event: unknown = {}) => events.get(name)!(event, ctx)
-	const control = (arg: string) => emit('budget', arg)
-
-	async function start(text = 'copy PRIVATE_MARKER') {
-		const result = await emit('input', { source: 'interactive', text })
-		const prompt = result && typeof result === 'object' && 'text' in result ? result.text : text
-		await Promise.all([
-			emit('before_agent_start', { prompt }),
-			emit('before_agent_start', { prompt })
-		])
-		await emit('agent_start')
-		await emit('message_start', { message: { role: 'user' } })
-		return prompt
-	}
-
-	return {
-		start,
-		control,
-		state,
-		judge,
-		emit,
-		history,
-		notices,
-		h,
-		logs,
-		recorder,
-		pi,
-		confidence,
-		menus,
-		ctx
-	}
-}
+import { fixture } from './budget.fixture.ts'
 
 void test('off, shadow and active decisions are isolated and a replay does not classify twice', async (t) => {
 	const { start, emit, control, state, judge, logs, recorder } = fixture(t)
@@ -134,12 +16,12 @@ void test('off, shadow and active decisions are isolated and a replay does not c
 	await control('auto')
 	await start()
 	assert.equal(state.effort, 'low')
-	assert.equal(state.model.id, 'group/6.3-astra')
+	assert.equal(state.model.id, 'group/6-luna')
 	assert.equal(state.auto, false)
 	await emit('agent_end')
 	await start('继续')
 	await emit('agent_end')
-	assert.equal(judge.mock.callCount(), 2)
+	assert.equal(judge.mock.callCount(), 3)
 	assert.equal(recorder.events.length, 3)
 	assert.ok(recorder.events.every((e) => Object.values(e.data).every((v) => typeof v !== 'string')))
 	assert.doesNotMatch(JSON.stringify([logs, recorder.events]), /PRIVATE_MARKER/)
@@ -147,7 +29,7 @@ void test('off, shadow and active decisions are isolated and a replay does not c
 	assert.equal(state.auto, true)
 })
 
-void test('system tokens alone allow a direct cold start and start a five-step cooldown', async (t) => {
+void test('a cold start can switch again after one round when Jev chooses a different pair', async (t) => {
 	const { start, control, state, logs, history, confidence, emit } = fixture(t)
 	history.length = 0
 	await control('auto')
@@ -156,6 +38,7 @@ void test('system tokens alone allow a direct cold start and start a five-step c
 	assert.equal(state.model.id, 'group/6-luna')
 	assert.equal(state.effort, 'low')
 	assert.partialDeepStrictEqual(logs.at(-1), { cold: true })
+	confidence.choice = 'sol_high'
 	await emit('message_end', {
 		message: {
 			role: 'assistant',
@@ -165,7 +48,13 @@ void test('system tokens alone allow a direct cold start and start a five-step c
 		}
 	})
 	await emit('tool_result', { toolCallId: 'a', toolName: 'read', isError: false })
-	assert.partialDeepStrictEqual(logs.at(-1), { cold: false, cooldown: 4 })
+	assert.partialDeepStrictEqual(logs.at(-1), {
+		cold: false,
+		steps_since_switch: 1,
+		reason: 'judge'
+	})
+	assert.equal(state.model.id, 'group/6.2-sol')
+	assert.equal(state.effort, 'high')
 })
 
 void test('a temporary override spans willContinue and restores a resumed lock', async (t) => {
@@ -230,7 +119,7 @@ void test('failed model change retains effort; manual commands and unavailable j
 	assert.equal(judge.mock.callCount(), 1)
 })
 
-void test('a plurality below 50% chooses a pair and keeps raw and applied decisions separate', async (t) => {
+void test('a plurality below 50% applies the selected pair directly', async (t) => {
 	const { start, control, state, logs, recorder, confidence, notices, menus } = fixture(t)
 	confidence.value = 0.19
 	await control('auto')
@@ -245,19 +134,19 @@ void test('a plurality below 50% chooses a pair and keeps raw and applied decisi
 	)
 	assert.equal(state.effort, 'low')
 	assert.partialDeepStrictEqual(logs.at(-1), {
-		reason: 'effort-first',
-		action: 'effort',
+		reason: 'judge',
+		action: 'model',
 		judge_tokens: 50,
 		judge_confidence: 0.19,
 		judge_top: 0.44,
 		judge_candidates: 15,
 		recommended: { model: 'luna', effort: 'low' },
-		selected_model: 'astra'
+		selected_model: 'luna'
 	})
 	assert.partialDeepStrictEqual(recorder.events[0]?.data, {
 		fallback: false,
-		judge_model: 1,
-		selected_model: 4,
+		selected_effort: 1,
+		selected_model: 1,
 		judge_candidates: 15
 	})
 	assert.match(notices.at(-1) ?? '', /15 choices, top 0\.44/)
@@ -291,7 +180,7 @@ void test('registry failure skips dispatch and preserves current effort', async 
 	assert.doesNotMatch(JSON.stringify(logs), /private registry/)
 })
 
-void test('one parallel step, fresh usage, confirmation and no replay or payload leaks', async (t) => {
+void test('one parallel step, fresh usage, switch history and no replay or payload leaks', async (t) => {
 	const { start, control, emit, confidence, judge, state, logs } = fixture(t)
 	confidence.review = '1'
 	await control('auto')
@@ -323,9 +212,12 @@ void test('one parallel step, fresh usage, confirmation and no replay or payload
 	assert.doesNotMatch(body, /PRIVATE_TOOL_CONTENT/)
 	assert.partialDeepStrictEqual(JSON.parse(body).state, {
 		usage: { input: 710, cached: 0, output: 11 },
+		previousRecommendation: 'luna_low',
+		stepsSinceSwitch: 1,
+		current: 'luna_low',
 		progress: { calls: 2, completed: 1, trigger: 'interval' }
 	})
-	assert.partialDeepStrictEqual(logs.at(-1), { review: true, completed_rounds: 1, action: 'model' })
+	assert.partialDeepStrictEqual(logs.at(-1), { review: true, completed_rounds: 1, action: 'hold' })
 	await emit('agent_end')
 	await result('a')
 	assert.equal(judge.mock.callCount(), 2)
@@ -375,24 +267,59 @@ void test('interrupted review cannot change the next task', async (t) => {
 	await emit('agent_end')
 	await pending
 	assert.equal(judge.mock.callCount(), 2)
-	assert.equal(state.model.id, 'group/6.3-astra')
+	assert.equal(state.model.id, 'group/6-luna')
 	assert.equal(logs.length, 1)
 })
 
-void test('warm effort needs cache support unless the user explicitly adjusts it', async (t) => {
-	const { start, emit, control, state, history } = fixture(t)
+void test('warm and stale prefixes supply measurements without vetoing the judge', async (t) => {
+	const { start, control, state, logs, history, judge, ctx, emit, recorder, confidence } =
+		fixture(t)
+	t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 14) })
 	state.model.compat.supportsConfigurationUpdate = false
+	ctx.getContextUsage = () => ({ tokens: 100000 })
 	history.push({
 		type: 'message',
-		message: { role: 'assistant', usage: { input: 1000, cacheWrite: 0, cacheRead: 90000 } }
+		timestamp: new Date(Date.now() - 4 * 3600000).toISOString(),
+		message: {
+			role: 'assistant',
+			usage: { input: 1000, cacheRead: 90000, cacheWrite: 0, output: 50 }
+		}
 	})
 	await control('auto')
+	await control('economy')
 	await start()
-	assert.equal(state.effort, 'high')
+	const request = (i: number) => JSON.parse(String(judge.mock.calls[i]?.arguments[1]?.body)).state
+	assert.partialDeepStrictEqual(request(0), {
+		contextTokens: 100000,
+		idleSeconds: 14400,
+		idleSource: 'assistant-entry',
+		cacheSafe: false,
+		freshSession: false,
+		usage: { cached: 90000 },
+		prefixInputQuotes: { astra: { uncachedUsd: 0.8, reusingLastPrefixUsd: 0.116 } }
+	})
+	assert.equal(state.model.id, 'group/6-luna')
+	await emit('agent_end', { willContinue: true })
+	t.mock.timers.tick(8000)
 	await emit('agent_end')
-	await control('down')
-	await start()
+	t.mock.timers.tick(2100)
+	confidence.choice = 'astra_medium'
+	await emit('input', { source: 'interactive', text: '继续' })
+	t.mock.timers.tick(4200)
+	await emit('before_agent_start', { prompt: '继续' })
+	await emit('agent_start')
+	await emit('message_start', { message: { role: 'user', content: '继续' } })
+	assert.partialDeepStrictEqual(request(1), {
+		idleSeconds: 2,
+		idleSource: 'task-end',
+		stepsSinceSwitch: 0
+	})
+	assert.equal(state.model.id, 'group/6.3-astra')
 	assert.equal(state.effort, 'medium')
+	assert.partialDeepStrictEqual(logs.at(-1), { reason: 'judge', idle_ms: 2100, applied: true })
+	assert.ok(Object.keys(recorder.events.at(-1)!.data).length <= 32)
 	await emit('agent_end')
-	assert.equal(state.effort, 'high')
+	confidence.choice = 'astra_low'
+	await start()
+	assert.equal(state.effort, 'low')
 })

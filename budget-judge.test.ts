@@ -26,6 +26,13 @@ const reply = {
 		},
 		next_review_steps: { type: 'choice', choice: '3', confidence: 0.7 },
 		gain: { type: 'noul', noul: 1 },
+		rework: { type: 'noul', noul: 0.7 },
+		feedback: {
+			type: 'choice',
+			choice: 'correction',
+			confidence: 0.98,
+			probabilities: { correction: 0.99, ordinary: 0.01 }
+		},
 		risk: { type: 'noul', noul: 0.6 },
 		continuation: { type: 'noul', noul: 0 },
 		context: { type: 'noul', noul: 0.2 },
@@ -38,18 +45,20 @@ const reply = {
 	}
 }
 
-void test('one credential-free request yields seven independent signals and billed input tokens', async (t) => {
+void test('one credential-free request yields interaction and routing signals with billed tokens', async (t) => {
 	const sent: Request[] = []
 	t.mock.method(globalThis, 'fetch', (input: RequestInfo | URL, init?: RequestInit) => {
 		sent.push(new Request(input, init))
 		return Promise.resolve(Response.json(reply))
 	})
 	const text = 'x'.repeat(4000)
-	const { signals, tokens, ms } = await judgeBudget(text, menu)
+	const { signals, feedback, tokens, ms } = await judgeBudget(text, menu)
+	assert.equal(feedback, 'correction')
 	assert.deepEqual(signals, {
 		recommended: { model: 'astra', effort: 'max' },
 		review: 3,
 		gain: 1,
+		rework: 0.7,
 		risk: 0.6,
 		continuation: 0,
 		context: 0.2,
@@ -90,6 +99,22 @@ void test('one credential-free request yields seven independent signals and bill
 	assert.deepEqual(Object.keys(questions.target.criteria), ['astra_max', 'sol_medium', 'luna_low'])
 })
 
+void test('ambiguous or inconsistent feedback cannot grant a correction', async (t) => {
+	const answers = structuredClone(reply.answers)
+	t.mock.method(globalThis, 'fetch', () => Promise.resolve(Response.json({ ...reply, answers })))
+	for (const [correction, ordinary] of [
+		[0.5, 0.5],
+		[0.1, 0.9],
+		[0.9, 0.5],
+		[1.1, -0.1]
+	] as const) {
+		answers.feedback.probabilities = { correction, ordinary }
+		const verdict = await judgeBudget(task, menu)
+		assert.equal(verdict.feedback, undefined)
+		assert.deepEqual(verdict.signals.recommended, menu.targets[0])
+	}
+})
+
 void test('review cadence is independent of rounds and absent or end disables it', async (t) => {
 	let next_review_steps: typeof reply.answers.next_review_steps | undefined
 	t.mock.method(globalThis, 'fetch', () =>
@@ -128,9 +153,12 @@ void test('reviews send only bounded action categories and approved counters', a
 		actions: ['search', 'read', 'run', 'edit'],
 		trigger: 'implementation'
 	})
+	assert.equal(JSON.parse(body).questions.feedback, undefined)
 	assert.equal(state.current, 'sol_medium')
 	assert.equal(state.cacheSafe, false)
 	assert.deepEqual(state.usage, { input: 100, cached: 700, output: 80 })
+	assert.equal(state.idleSeconds, undefined)
+	assert.equal(state.prefixInputQuotes, undefined)
 	await judgeBudget(task, { ...menu, progress: { ...progress, trigger: 'private', calls: -1 } })
 	assert.ok(!body.includes('private'))
 	assert.equal(JSON.parse(body).state.progress.calls, undefined)
@@ -230,7 +258,16 @@ void test('a rejected judgment keeps measured usage and identifies the failure s
 	)
 	await assert.rejects(judgeBudget(task, menu), {
 		reason: 'tie',
-		info: { http: 200, tokens: 702, confidence: 0.19, top: 0.4, gap: 0, sum: 1, candidates: 3 }
+		info: {
+			http: 200,
+			tokens: 702,
+			confidence: 0.19,
+			top: 0.4,
+			gap: 0,
+			sum: 1,
+			candidates: 3,
+			feedback: 'correction'
+		}
 	})
 })
 

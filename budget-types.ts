@@ -37,6 +37,7 @@ export type Progress = {
 }
 
 export type Signals = {
+	rework?: number
 	review?: number
 	recommended: Target
 	gain: number
