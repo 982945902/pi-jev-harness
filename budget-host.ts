@@ -1,11 +1,20 @@
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import { restore } from './budget-commands.ts'
+import type { Meter } from './budget-progress.ts'
 import { groups, levels, type Family, type Preferences, type Target } from './budget-types.ts'
 
 export type BudgetApi = Pick<
 	ExtensionAPI,
-	'registerCommand' | 'on' | 'setModel' | 'getThinkingLevel' | 'setThinkingLevel' | 'appendEntry'
+	| 'registerCommand'
+	| 'registerTool'
+	| 'zod'
+	| 'getActiveTools'
+	| 'on'
+	| 'setModel'
+	| 'getThinkingLevel'
+	| 'setThinkingLevel'
+	| 'appendEntry'
 >
 
 const entryType = 'jev-budget-v1'
@@ -53,12 +62,18 @@ export function combinations(ctx: ExtensionContext, fixed: Partial<Target>) {
 	return targets
 }
 
-export function usage(ctx: ExtensionContext) {
+export function usage(ctx: ExtensionContext, lastEnd?: number, startedAt = Date.now()): Meter {
 	const branch = ctx.sessionManager.getBranch()
 	const entry = branch.findLast((e) => e.type === 'message' && e.message.role === 'assistant')
+	const idleMs = startedAt - (lastEnd ?? Date.parse(entry?.timestamp ?? ''))
+	const timing: Pick<Meter, 'idleSource' | 'idleMs'> =
+		Number.isFinite(idleMs) && idleMs >= 0
+			? { idleMs, idleSource: lastEnd === undefined ? 'assistant-entry' : 'task-end' }
+			: {}
 	if (entry?.type === 'message' && entry.message.role === 'assistant') {
 		const u = entry.message.usage
 		return {
+			...timing,
 			input: u.input + u.cacheWrite,
 			cached: u.cacheRead,
 			output: u.output ?? 0,
@@ -66,6 +81,7 @@ export function usage(ctx: ExtensionContext) {
 		}
 	}
 	return {
+		...timing,
 		input: 0,
 		cached: 0,
 		output: 0,

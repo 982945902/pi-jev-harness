@@ -95,7 +95,14 @@ export const POINT_TOOLS = [
 	'jev_trace'
 ]
 
-export const THRESHOLD_ALWAYS_KEEP = ['read', 'eval', DELEGATE_TOOL, DISCOVER_TOOL, ...POINT_TOOLS]
+export const THRESHOLD_ALWAYS_KEEP = [
+	'read',
+	'eval',
+	'jev_budget',
+	DELEGATE_TOOL,
+	DISCOVER_TOOL,
+	...POINT_TOOLS
+]
 
 export const READ_TOOLS = ['read', 'grep', 'jev_grep', 'find', 'ls', DELEGATE_TOOL, DISCOVER_TOOL]
 

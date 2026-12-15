@@ -17,7 +17,14 @@ const categories: Record<string, string> = {
 
 type Result = { toolCallId: string; toolName: string; isError: boolean }
 
-export type Meter = { input: number; cached: number; output: number; cold: boolean }
+export type Meter = {
+	input: number
+	cached: number
+	output: number
+	cold: boolean
+	idleMs?: number
+	idleSource?: 'task-end' | 'assistant-entry'
+}
 
 /** Only the original assistant calls count. Nested tools, advisor calls and retries are excluded. */
 export class ProgressTracker {

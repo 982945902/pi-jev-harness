@@ -1,8 +1,8 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import { combinations, type Snapshot } from './budget-host.ts'
+import type { Interactions } from './budget-interactions.ts'
 import { BudgetFailure, failures, judgeBudget, type JudgeInfo } from './budget-judge.ts'
-import { chooseBudget, isContinuation } from './budget-policy.ts'
 import type { Meter } from './budget-progress.ts'
 import {
 	levels,
@@ -15,14 +15,16 @@ import type { Harness } from './types.ts'
 
 export type ReviewContext = {
 	meter: Meter
+	interactions: Interactions | undefined
 	progress?: Progress | undefined
-	previous?: Target['model'] | undefined
-	cooldown: number
+	steering?: Progress
+	previous: Target | undefined
+	stepsSinceSwitch: number | undefined
+	contextTokens: number | undefined
 	cacheSafe: boolean
 }
 
 export type Decision = JudgeInfo & {
-	savings?: number
 	target: Target
 	reason: string
 	signals?: Signals
@@ -30,7 +32,7 @@ export type Decision = JudgeInfo & {
 	failure?: keyof typeof failures
 }
 
-export type Input = { text: string; once?: Partial<Target> | undefined }
+export type Input = { text: string; startedAt: number; once?: Partial<Target> | undefined }
 
 export async function decide(
 	ctx: ExtensionContext,
@@ -44,7 +46,6 @@ export async function decide(
 	const target = { model: fixed.model ?? before.model, effort: fixed.effort ?? before.effort }
 	if (input.once || (fixed.model && fixed.effort))
 		return { target, reason: input.once ? 'once' : 'lock' }
-	if (isContinuation(input.text)) return { target, reason: 'continuation' }
 	const started = performance.now()
 	let targets
 	try {
@@ -53,7 +54,7 @@ export async function decide(
 		return { target, reason: 'policy', failure: 'policy' }
 	}
 	if (!targets.length) return { target: before, reason: 'unavailable' }
-	if (targets.length === 1) return { target, reason: 'only-option' }
+	if (targets.length === 1) return { target: targets[0]!, reason: 'only-option' }
 	let verdict
 	try {
 		verdict = await judgeBudget(
@@ -62,7 +63,12 @@ export async function decide(
 				targets,
 				policy: prefs.policy,
 				...(review.progress && { progress: review.progress }),
+				...(review.steering && { steering: review.steering }),
 				current: before,
+				interactions: review.interactions,
+				contextTokens: review.contextTokens,
+				previous: review.previous,
+				stepsSinceSwitch: review.stepsSinceSwitch,
 				usage: review.meter,
 				cacheSafe: review.cacheSafe
 			},
@@ -74,19 +80,7 @@ export async function decide(
 		const reason = error.reason
 		return { target, reason, failure: reason, ms, ...error.info }
 	}
-	try {
-		const policy = { ...prefs, lock: fixed }
-		const gate = {
-			confirmations: review.previous === verdict.signals.recommended.model ? 2 : 1,
-			cooldown: review.cooldown
-		}
-		return {
-			...chooseBudget(before, policy, verdict.signals, targets, review.meter, gate),
-			...verdict
-		}
-	} catch {
-		return { target, reason: 'policy', failure: 'policy', ...verdict }
-	}
+	return { target: verdict.signals.recommended, reason: 'judge', ...verdict }
 }
 
 const family = { luna: 1, terra: 2, sol: 3, astra: 4 }
@@ -94,8 +88,7 @@ const family = { luna: 1, terra: 2, sol: 3, astra: 4 }
 function signalMetrics(s: Signals | undefined) {
 	if (!s) return {}
 	return {
-		judge_model: family[s.recommended.model],
-		judge_effort: levels.indexOf(s.recommended.effort) + 1,
+		...(s.rework === undefined ? {} : { rework: s.rework }),
 		risk: s.risk,
 		gain: s.gain,
 		context: s.context,
@@ -109,7 +102,7 @@ function measurements(d: Decision) {
 		judge_ms: d.ms ?? 0,
 		judge_tokens: d.tokens ?? 0,
 		...(d.candidates === undefined ? {} : { judge_candidates: d.candidates }),
-		...(d.top === undefined ? {} : { judge_top: d.top, judge_gap: d.gap!, judge_sum: d.sum! }),
+		...(d.top === undefined ? {} : { judge_top: d.top }),
 		...(d.http === undefined ? {} : { judge_http: d.http }),
 		...(d.confidence === undefined ? {} : { judge_confidence: d.confidence })
 	}
@@ -117,13 +110,20 @@ function measurements(d: Decision) {
 
 function reviewMetrics(d: Decision, review: ReviewContext) {
 	const triggers = ['interval', 'errors', 'implementation', 'compact', 'steering', 'mechanical']
+	const progress = review.progress ?? review.steering
 	return {
+		...measurements(d),
+		cache_read: review.meter.cached,
+		input_tokens: review.meter.input,
 		next_review_steps: d.signals?.review ?? 0,
-		completed_rounds: review.progress?.completed ?? 0,
-		review_trigger: review.progress ? 1 + triggers.indexOf(review.progress.trigger) : 0,
-		cooldown: review.cooldown,
+		completed_rounds: progress?.completed ?? 0,
+		review_trigger: progress ? 1 + triggers.indexOf(progress.trigger) : 0,
 		cold: review.meter.cold,
-		...(d.savings === undefined ? {} : { projected_savings: d.savings })
+		...(review.stepsSinceSwitch === undefined
+			? {}
+			: { steps_since_switch: review.stepsSinceSwitch }),
+		...(review.contextTokens === undefined ? {} : { context_tokens: review.contextTokens }),
+		...(review.meter.idleMs === undefined ? {} : { idle_ms: review.meter.idleMs })
 	}
 }
 
@@ -138,49 +138,46 @@ export function record(
 ) {
 	const model = d.target.model !== before.model
 	const effort = d.target.effort !== before.effort
-	let action = effort ? 'effort' : 'hold'
-	if (model) action = 'model'
-	const { input, cached } = review.meter
+	const sessionId = ctx.sessionManager.getSessionId()
 	const extra = reviewMetrics(d, review)
-	const data = {
+	h.log({
+		what: 'budget',
+		sessionId,
 		...extra,
-		trigger: review.progress?.trigger ?? 'start',
+		applied,
+		trigger: review.progress?.trigger ?? review.steering?.trigger ?? 'start',
 		mode: prefs.mode,
 		policy: prefs.policy,
-		action,
-		applied,
+		action: (model && 'model') || (effort && 'effort') || 'hold',
 		reason: d.reason,
 		model: before.model,
 		effort: before.effort,
 		selected_model: d.target.model,
 		selected_effort: d.target.effort,
-		cache_read: cached,
-		input_tokens: input,
-		...measurements(d),
+		idle_source: review.meter.idleSource,
+		interactions: review.interactions,
+		judge_sum: d.sum,
+		judge_gap: d.gap,
 		judge_failure: d.failure,
+		feedback: d.feedback,
 		...d.signals,
 		review: !!review.progress
-	}
-	const sessionId = ctx.sessionManager.getSessionId()
-	h.log({ what: 'budget', sessionId, ...data })
+	})
 	const metrics = {
 		...extra,
-		shadow: prefs.mode === 'shadow',
 		applied,
+		shadow: prefs.mode === 'shadow',
 		model_change: model,
 		effort_change: effort,
-		cache_protected: d.reason.startsWith('cache'),
-		effort_first: d.reason === 'effort-first',
 		fallback: !!d.failure || d.reason === 'unavailable' || d.reason === 'apply-failed',
-		judge_failure: d.failure ? failures[d.failure] : 0,
+		...(d.failure && { judge_failure: failures[d.failure] }),
 		manual: d.reason === 'lock' || d.reason === 'once',
 		current_model: family[before.model],
 		selected_model: family[d.target.model],
 		current_effort: levels.indexOf(before.effort) + 1,
 		selected_effort: levels.indexOf(d.target.effort) + 1,
-		cache_read: cached,
-		input_tokens: input,
-		...measurements(d),
+		...(d.reason === 'assistant' && { assistant_choice: true }),
+		...(d.feedback && { user_correction: d.feedback === 'correction' }),
 		...signalMetrics(d.signals)
 	}
 	const scope = h.telemetry?.scope(sessionId)
