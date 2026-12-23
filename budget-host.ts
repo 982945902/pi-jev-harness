@@ -114,7 +114,7 @@ export function savedState(ctx: ExtensionContext) {
 	if (item?.type !== 'custom') return
 	const data = item.data
 	if (!data || typeof data !== 'object' || !('prefs' in data)) return
-	const prefs = restore(data.prefs)
+	const prefs = restore(data.prefs, ctx.sessionManager.getSessionId())
 	if (!prefs) return
 	return {
 		prefs,

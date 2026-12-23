@@ -57,6 +57,78 @@ void test('a cold start can switch again after one round when Jev chooses a diff
 	assert.equal(state.effort, 'high')
 })
 
+void test('advisor directly selects at startup and after all parallel calls, then preserves locks', async (t) => {
+	const { start, control, emit, state, judge, logs, notices, recorder } = fixture(t)
+	const targets = ['luna_low', 'astra_medium']
+	judge.mock.mockImplementation((url: unknown) => {
+		assert.equal(url, 'http://127.0.0.1:3425/v1/chat/completions')
+		const target = targets.shift()
+		assert.ok(target)
+		return Promise.resolve(
+			Response.json({
+				model: 'opencode-go/deepseek-v4.1-flash',
+				usage: { prompt_tokens: 100 },
+				choices: [
+					{
+						finish_reason: 'stop',
+						message: {
+							content: JSON.stringify({ target, next_review_steps: targets.length ? '1' : 'end' })
+						}
+					}
+				]
+			})
+		)
+	})
+	await control('advisor')
+	await start('你前面理解错了，请重新核对。')
+	assert.equal(state.model.id, 'group/6-luna')
+	assert.equal(state.effort, 'low')
+	assert.partialDeepStrictEqual(logs.at(-1), { reason: 'advisor', mode: 'advisor', applied: true })
+	await emit('message_end', {
+		message: {
+			role: 'assistant',
+			stopReason: 'toolUse',
+			content: ['a', 'b'].map((id) => ({ type: 'toolCall', id, name: 'read' })),
+			usage: { input: 21, cacheRead: 0, cacheWrite: 0, output: 2 }
+		}
+	})
+	await emit('tool_result', { toolCallId: 'a', toolName: 'read', isError: false })
+	assert.equal(judge.mock.callCount(), 1)
+	await emit('tool_result', { toolCallId: 'b', toolName: 'read', isError: false })
+	assert.equal(judge.mock.callCount(), 2)
+	assert.equal(state.model.id, 'group/6.3-astra')
+	assert.equal(state.effort, 'medium')
+	assert.partialDeepStrictEqual(logs.at(-1), { reason: 'advisor', review: true, applied: true })
+	assert.partialDeepStrictEqual(recorder.events.at(-1)?.data, { advisor: true })
+	assert.doesNotMatch(JSON.stringify(logs), /你前面理解错了/)
+	await emit('agent_end')
+	await control('lock sol high')
+	await emit('session_start')
+	await start('继续')
+	assert.equal(judge.mock.callCount(), 2)
+	assert.equal(state.model.id, 'group/6.2-sol')
+	assert.equal(state.effort, 'high')
+	await emit('agent_end')
+	await control('unlock')
+	await control('status')
+	assert.match(notices.at(-1) ?? '', /Budget advisor/)
+	await control('off')
+	assert.equal(state.model.id, 'group/6.3-astra')
+	assert.equal(state.auto, true)
+})
+
+void test('forked advisor sessions require fresh opt-in before sending dialogue', async (t) => {
+	const { control, start, emit, setSessionId, judge, notices } = fixture(t)
+	await control('advisor')
+	await control('lock medium')
+	setSessionId('fork')
+	await emit('session_branch')
+	await start('Continue the parent task with its prior dialogue.')
+	assert.equal(judge.mock.callCount(), 0)
+	await control('status')
+	assert.match(notices.at(-1) ?? '', /Budget off/)
+})
+
 void test('a temporary override spans willContinue and restores a resumed lock', async (t) => {
 	const { start, emit, control, state, judge } = fixture(t)
 	await control('sol medium')

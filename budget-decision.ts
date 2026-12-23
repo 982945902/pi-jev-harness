@@ -1,10 +1,12 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
+import { judgeAdvisor } from './budget-advisor.ts'
 import { combinations, type Snapshot } from './budget-host.ts'
 import type { Interactions } from './budget-interactions.ts'
 import { BudgetFailure, failures, judgeBudget, type JudgeInfo } from './budget-judge.ts'
 import type { Meter } from './budget-progress.ts'
 import {
+	automatic,
 	levels,
 	type Preferences,
 	type Progress,
@@ -42,7 +44,7 @@ export async function decide(
 	signal: AbortSignal,
 	review: ReviewContext
 ): Promise<Decision> {
-	const fixed = { ...(prefs.mode === 'auto' ? prefs.lock : {}), ...input.once }
+	const fixed = { ...(automatic(prefs.mode) ? prefs.lock : {}), ...input.once }
 	const target = { model: fixed.model ?? before.model, effort: fixed.effort ?? before.effort }
 	if (input.once || (fixed.model && fixed.effort))
 		return { target, reason: input.once ? 'once' : 'lock' }
@@ -57,30 +59,34 @@ export async function decide(
 	if (targets.length === 1) return { target: targets[0]!, reason: 'only-option' }
 	let verdict
 	try {
-		verdict = await judgeBudget(
-			input.text,
-			{
-				targets,
-				policy: prefs.policy,
-				...(review.progress && { progress: review.progress }),
-				...(review.steering && { steering: review.steering }),
-				current: before,
-				interactions: review.interactions,
-				contextTokens: review.contextTokens,
-				previous: review.previous,
-				stepsSinceSwitch: review.stepsSinceSwitch,
-				usage: review.meter,
-				cacheSafe: review.cacheSafe
-			},
-			signal
-		)
+		const menu = {
+			targets,
+			policy: prefs.policy,
+			...(review.progress && { progress: review.progress }),
+			...(review.steering && { steering: review.steering }),
+			current: before,
+			interactions: review.interactions,
+			contextTokens: review.contextTokens,
+			previous: review.previous,
+			stepsSinceSwitch: review.stepsSinceSwitch,
+			usage: review.meter,
+			cacheSafe: review.cacheSafe
+		}
+		verdict =
+			prefs.mode === 'advisor'
+				? await judgeAdvisor(input.text, ctx, menu, signal)
+				: await judgeBudget(input.text, menu, signal)
 	} catch (error) {
 		if (!(error instanceof BudgetFailure)) throw error
 		const ms = Math.round(performance.now() - started)
 		const reason = error.reason
 		return { target, reason, failure: reason, ms, ...error.info }
 	}
-	return { target: verdict.signals.recommended, reason: 'judge', ...verdict }
+	return {
+		target: verdict.signals.recommended,
+		reason: prefs.mode === 'advisor' ? 'advisor' : 'judge',
+		...verdict
+	}
 }
 
 const family = { luna: 1, terra: 2, sol: 3, astra: 4 }
@@ -89,11 +95,13 @@ function signalMetrics(s: Signals | undefined) {
 	if (!s) return {}
 	return {
 		...(s.rework === undefined ? {} : { rework: s.rework }),
-		risk: s.risk,
-		gain: s.gain,
-		context: s.context,
-		continuation: s.continuation,
-		rounds: { one: 1, few: 3, several: 10, many: 16 }[s.rounds]
+		...(s.risk === undefined ? {} : { risk: s.risk }),
+		...(s.gain === undefined ? {} : { gain: s.gain }),
+		...(s.context === undefined ? {} : { context: s.context }),
+		...(s.continuation === undefined ? {} : { continuation: s.continuation }),
+		...(s.rounds === undefined
+			? {}
+			: { rounds: { one: 1, few: 3, several: 10, many: 16 }[s.rounds] })
 	}
 }
 
@@ -167,6 +175,7 @@ export function record(
 		...extra,
 		applied,
 		shadow: prefs.mode === 'shadow',
+		...(prefs.mode === 'advisor' && { advisor: true }),
 		model_change: model,
 		effort_change: effort,
 		fallback: !!d.failure || d.reason === 'unavailable' || d.reason === 'apply-failed',
