@@ -46,7 +46,7 @@ function host() {
 		compat: { supportsConfigurationUpdate: true }
 	}))
 	const state = { model: m[0]!, effort: 'high', auto: true, fail: false, kind: 'main' }
-	let sessionId = 'dev'
+	const session = { id: 'dev' }
 	const ctx = {
 		agent: {
 			get kind() {
@@ -54,7 +54,7 @@ function host() {
 			}
 		},
 		models: { current: () => state.model, list: () => m },
-		sessionManager: { getSessionId: () => sessionId, getBranch: () => history },
+		sessionManager: { getSessionId: () => session.id, getBranch: () => history },
 		isIdle: () => true,
 		hasPendingMessages: () => false,
 		getContextUsage: () => ({ tokens: 1024 }),
@@ -83,18 +83,7 @@ function host() {
 	}
 	// SAFETY: the handlers are invoked below with the event contexts each hook requires.
 	registerBudget(pi as BudgetApi, h)
-	return {
-		events,
-		state,
-		history,
-		notices,
-		h,
-		logs,
-		recorder,
-		pi,
-		ctx,
-		setSessionId: (id: string) => (sessionId = id)
-	}
+	return { events, state, history, notices, h, logs, recorder, pi, ctx, session }
 }
 
 function fakeJudge(t: TestContext) {
@@ -148,7 +137,7 @@ function fakeJudge(t: TestContext) {
 }
 
 export function fixture(t: TestContext) {
-	const { events, state, history, notices, h, logs, recorder, pi, ctx, setSessionId } = host()
+	const { events, state, history, notices, h, logs, recorder, pi, ctx, session } = host()
 	const { judge, confidence, menus } = fakeJudge(t)
 	const emit = (name: string, event: unknown = {}) => events.get(name)!(event, ctx)
 	const control = (arg: string) => emit('budget', arg)
@@ -168,7 +157,7 @@ export function fixture(t: TestContext) {
 	return {
 		start,
 		control,
-		setSessionId,
+		setSessionId: (id: string) => (session.id = id),
 		state,
 		judge,
 		emit,
