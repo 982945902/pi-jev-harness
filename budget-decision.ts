@@ -1,7 +1,7 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import { judgeAdvisor } from './budget-advisor.ts'
-import { combinations, type Snapshot } from './budget-host.ts'
+import { combinations, heldTarget, nearestCandidate, type Snapshot } from './budget-host.ts'
 import type { Interactions } from './budget-interactions.ts'
 import { BudgetFailure, failures, judgeBudget, type JudgeInfo } from './budget-judge.ts'
 import type { Meter } from './budget-progress.ts'
@@ -36,6 +36,21 @@ export type Decision = JudgeInfo & {
 
 export type Input = { text: string; startedAt: number; once?: Partial<Target> | undefined }
 
+function onceTarget(
+	before: Snapshot,
+	fixed: Partial<Target>,
+	candidates: readonly Target[]
+): Decision {
+	const target = { model: fixed.model ?? before.model, effort: fixed.effort ?? before.effort }
+	if (fixed.model && !fixed.effort) {
+		const nearest = nearestCandidate(candidates, target.model, target.effort)
+		if (nearest) return { target: nearest, reason: 'once' }
+	}
+	return candidates.some((item) => item.model === target.model && item.effort === target.effort)
+		? { target, reason: 'once' }
+		: { target: before, reason: 'unavailable' }
+}
+
 export async function decide(
 	ctx: ExtensionContext,
 	prefs: Preferences,
@@ -44,18 +59,23 @@ export async function decide(
 	signal: AbortSignal,
 	review: ReviewContext
 ): Promise<Decision> {
-	const fixed = { ...(automatic(prefs.mode) ? prefs.lock : {}), ...input.once }
+	const locked = automatic(prefs.mode) ? prefs.lock : {}
+	const fixed = { ...locked, ...input.once }
 	const target = { model: fixed.model ?? before.model, effort: fixed.effort ?? before.effort }
-	if (input.once || (fixed.model && fixed.effort))
-		return { target, reason: input.once ? 'once' : 'lock' }
-	const started = performance.now()
 	let targets
 	try {
 		targets = combinations(ctx, fixed)
 	} catch {
-		return { target, reason: 'policy', failure: 'policy' }
+		return { target: before, reason: 'policy', failure: 'policy' }
 	}
-	if (!targets.length) return { target: before, reason: 'unavailable' }
+	const held = heldTarget(before, locked, targets)
+	if (input.once) return onceTarget(before, fixed, targets)
+	if (fixed.model && fixed.effort)
+		return targets.some((item) => item.model === target.model && item.effort === target.effort)
+			? { target, reason: 'lock' }
+			: { target: held, reason: 'unavailable' }
+	const started = performance.now()
+	if (!targets.length) return { target: held, reason: 'unavailable' }
 	if (targets.length === 1) return { target: targets[0]!, reason: 'only-option' }
 	let verdict
 	try {
@@ -80,7 +100,7 @@ export async function decide(
 		if (!(error instanceof BudgetFailure)) throw error
 		const ms = Math.round(performance.now() - started)
 		const reason = error.reason
-		return { target, reason, failure: reason, ms, ...error.info }
+		return { target: held, reason, failure: reason, ms, ...error.info }
 	}
 	return {
 		target: verdict.signals.recommended,
@@ -89,7 +109,7 @@ export async function decide(
 	}
 }
 
-const family = { luna: 1, terra: 2, sol: 3, astra: 4 }
+const family = { luna: 1, terra: 2, sol: 3, astra: 4, deepseek: 5 }
 
 function signalMetrics(s: Signals | undefined) {
 	if (!s) return {}

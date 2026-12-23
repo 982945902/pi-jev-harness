@@ -1,11 +1,56 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import * as zod from '@oh-my-pi/omptype/zod'
 
+import { correctionSchema } from './budget-feedback.ts'
 import { fixture } from './budget.fixture.ts'
 
 const request = { id: 'pick', args: { model: 'sol', effort: 'high' } }
 
 const result = { toolName: 'jev_budget', toolCallId: 'pick', isError: false }
+
+void test('correction tool schema includes DeepSeek', () => {
+	const schema = correctionSchema(zod)
+	assert.deepEqual(schema.parse({ model: 'deepseek', effort: 'max' }), {
+		model: 'deepseek',
+		effort: 'max'
+	})
+})
+
+void test('a correction accepts a supported DeepSeek pair and rejects an unavailable effort', async (t) => {
+	const { control, confidence, emit, state } = fixture(t)
+	await control('auto')
+	confidence.correction = true
+	const prompt = '先前纠正的任务仍未完成，请继续修正。'
+	await emit('input', { source: 'interactive', text: prompt })
+	await emit('before_agent_start', { prompt })
+	await emit('agent_start')
+	await emit('message_start', { message: { role: 'user', content: prompt } })
+	await emit('message_end', step('pick'))
+	await assert.rejects(
+		async () => emit('jev_budget', { id: 'pick', args: { model: 'deepseek', effort: 'medium' } }),
+		/unavailable/
+	)
+	await emit('jev_budget', { id: 'pick', args: { model: 'deepseek', effort: 'high' } })
+	await emit('tool_result', { ...result, toolCallId: 'pick' })
+	assert.equal(state.model.id, 'opencode-go/deepseek-v4.1-flash')
+	assert.equal(state.effort, 'high')
+})
+
+void test('correction handoff with a model-only DeepSeek lock applies a supported pair', async (t) => {
+	const { control, confidence, emit, state } = fixture(t)
+	state.effort = 'medium'
+	await control('auto')
+	await control('lock deepseek')
+	confidence.correction = true
+	const prompt = '你之前误解了要求，请修正结果。'
+	await emit('input', { source: 'interactive', text: prompt })
+	await emit('before_agent_start', { prompt })
+	await emit('agent_start')
+	await emit('message_start', { message: { role: 'user', content: prompt } })
+	assert.equal(state.model.id, 'opencode-go/deepseek-v4.1-flash')
+	assert.equal(state.effort, 'low')
+})
 
 function step(...ids: string[]) {
 	return {

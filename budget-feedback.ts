@@ -1,9 +1,16 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import type { Decision, ReviewContext } from './budget-decision.ts'
-import { combinations, current, same, type BudgetApi, type Snapshot } from './budget-host.ts'
+import {
+	combinations,
+	current,
+	heldTarget,
+	same,
+	type BudgetApi,
+	type Snapshot
+} from './budget-host.ts'
 import type { ProgressTracker } from './budget-progress.ts'
-import { levels, type Preferences, type Target } from './budget-types.ts'
+import { familyIds, levels, type Preferences, type Target } from './budget-types.ts'
 
 export const BUDGET_TOOL = 'jev_budget'
 
@@ -28,7 +35,9 @@ export function beginCorrection(
 		!pi.getActiveTools().includes(BUDGET_TOOL)
 	)
 		return
-	d.target = { model: prefs.lock.model ?? before.model, effort: prefs.lock.effort ?? before.effort }
+	const choices = combinations(ctx, prefs.lock)
+	if (!choices.length) return
+	d.target = heldTarget(before, prefs.lock, choices)
 	d.reason = 'handoff'
 	return { session: ctx.sessionManager.getSessionId(), before, review }
 }
@@ -135,6 +144,10 @@ export function confirmedSelection(
 	return { target: choice.target, reason: 'assistant' }
 }
 
+export function correctionSchema(z: BudgetApi['zod']) {
+	return z.object({ model: z.enum(familyIds), effort: z.enum(levels) }).strict()
+}
+
 export function registerFeedback(
 	pi: BudgetApi,
 	queue: (id: string, target: Target, ctx: ExtensionContext, signal?: AbortSignal) => void
@@ -146,10 +159,8 @@ export function registerFeedback(
 		loadMode: 'essential',
 		approval: 'write',
 		description:
-			'Only when the current task has a Jev correction notice, choose a listed private model and effort for the next inference. One choice per correction. Cannot override manual controls.',
-		parameters: z
-			.object({ model: z.enum(['astra', 'sol', 'terra', 'luna']), effort: z.enum(levels) })
-			.strict(),
+			'Only when the current task has a Jev correction notice, choose a listed model and supported effort for the next inference. One choice per correction. Cannot override manual controls.',
+		parameters: correctionSchema(z),
 		async execute(id, params, signal, _update, ctx) {
 			signal?.throwIfAborted()
 			queue(id, params, ctx, signal)

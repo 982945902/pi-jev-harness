@@ -79,8 +79,14 @@ void test('one credential-free request yields interaction and routing signals wi
 	const { model, state, questions } = await request.json()
 	assert.equal(model, 'openrouter/~typesafe/jev-latest')
 	assert.equal(state.request, text)
-	assert.deepEqual(Object.keys(state.shortUsdPerMillion).sort(), ['astra', 'luna', 'sol', 'terra'])
-	for (const family of ['astra', 'sol', 'terra', 'luna']) {
+	assert.deepEqual(Object.keys(state.shortUsdPerMillion).sort(), [
+		'astra',
+		'deepseek',
+		'luna',
+		'sol',
+		'terra'
+	])
+	for (const family of ['astra', 'sol', 'terra', 'luna', 'deepseek']) {
 		const { input, cached, output } = state.shortUsdPerMillion[family]
 		assert.ok(output > input && input > cached && cached > 0)
 	}

@@ -14,13 +14,14 @@ import {
 	type Handoff
 } from './budget-feedback.ts'
 import {
+	adjustmentEfforts,
 	apply,
 	current,
-	inventory,
 	same,
 	savedState,
 	saveState,
 	usage,
+	validBudgetTarget,
 	type BudgetApi,
 	type BudgetState,
 	type Snapshot
@@ -112,20 +113,23 @@ class Controller {
 			)
 		if (!before || !enabled(this.h))
 			return ctx.ui.notify(
-				'Budget requires /jev-harness on and a private Foldport GPT group in a main session.',
+				'Budget requires /jev-harness on and a supported model in a main session.',
 				'warning'
 			)
 		if (!ctx.isIdle() || this.busy)
 			return ctx.ui.notify('Wait for the current task to finish.', 'warning')
 		try {
-			const next = command(prefs, op, before, ctx.sessionManager.getSessionId())
+			const supportedEfforts = adjustmentEfforts(ctx, prefs, before)
+			const next = command(prefs, op, before, ctx.sessionManager.getSessionId(), supportedEfforts)
 			const changed = expected && !same(before, expected)
 			const model = next.once?.model ?? next.lock.model
-			if (model && (next.once || automatic(next.mode)) && !inventory(ctx).includes(model))
-				throw new Error(`Unavailable group ${model}`)
+			if (!validBudgetTarget(ctx, before, next.lock, next.once, automatic(next.mode))) {
+				const rejected = next.lock.model ?? next.lock.effort ?? model ?? next.once?.effort
+				throw new Error(`Unavailable model or effort ${rejected}`)
+			}
 			if (model && model !== before.model)
 				ctx.ui.notify(
-					'Switching groups may rebuild the prompt cache. Use /budget cancel for a pending once.',
+					'Switching models may rebuild the prompt cache. Use /budget cancel for a pending once.',
 					'warning'
 				)
 			if (!automatic(next.mode) && baseline && expected && same(before, expected)) {

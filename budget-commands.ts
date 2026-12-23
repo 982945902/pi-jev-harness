@@ -36,11 +36,19 @@ function target(first: string | undefined, second?: string): Partial<Target> | u
 	return undefined
 }
 
+function adjacent(effort: Level, op: 'up' | 'down', supported: readonly Level[]) {
+	const index = levels.indexOf(effort)
+	return op === 'up'
+		? supported.find((value) => levels.indexOf(value) > index)
+		: [...supported].toReversed().find((value) => levels.indexOf(value) < index)
+}
+
 export function command(
 	prefs: Preferences,
 	args: string,
 	current: Target,
-	sessionId?: string
+	sessionId?: string,
+	supportedEfforts: readonly Level[] = levels
 ): Preferences {
 	const [op, first, second, extra] = args.trim().split(/\s+/, 4)
 	if (first === undefined) {
@@ -65,10 +73,11 @@ export function command(
 			delete next.once
 			return next
 		}
-		if (op === 'up' || op === 'down') {
-			const index = levels.indexOf(current.effort) + (op === 'up' ? 1 : -1)
-			return { ...prefs, once: { effort: levels[index] ?? current.effort } }
-		}
+		if (op === 'up' || op === 'down')
+			return {
+				...prefs,
+				once: { effort: adjacent(current.effort, op, supportedEfforts) ?? current.effort }
+			}
 	}
 
 	if (extra === undefined) {

@@ -200,9 +200,9 @@ void test('a plurality below 50% applies the selected pair directly', async (t) 
 	assert.equal(menus.length, 1)
 	assert.deepEqual(
 		menus[0],
-		['astra', 'sol', 'luna'].flatMap((m) =>
-			['low', 'medium', 'high', 'xhigh', 'max'].map((e) => `${m}_${e}`)
-		)
+		['astra', 'sol', 'luna']
+			.flatMap((m) => ['low', 'medium', 'high', 'xhigh', 'max'].map((e) => `${m}_${e}`))
+			.concat(['deepseek_low', 'deepseek_high', 'deepseek_max'])
 	)
 	assert.equal(state.effort, 'low')
 	assert.partialDeepStrictEqual(logs.at(-1), {
@@ -211,7 +211,7 @@ void test('a plurality below 50% applies the selected pair directly', async (t) 
 		judge_tokens: 50,
 		judge_confidence: 0.19,
 		judge_top: 0.44,
-		judge_candidates: 15,
+		judge_candidates: 18,
 		recommended: { model: 'luna', effort: 'low' },
 		selected_model: 'luna'
 	})
@@ -219,9 +219,9 @@ void test('a plurality below 50% applies the selected pair directly', async (t) 
 		fallback: false,
 		selected_effort: 1,
 		selected_model: 1,
-		judge_candidates: 15
+		judge_candidates: 18
 	})
-	assert.match(notices.at(-1) ?? '', /15 choices, top 0\.44/)
+	assert.match(notices.at(-1) ?? '', /18 choices, top 0\.44/)
 	assert.doesNotMatch(JSON.stringify([logs, recorder.events, notices]), /PRIVATE_MARKER/)
 })
 
@@ -237,7 +237,7 @@ void test('locks narrow the menu and unsupported levels and small contexts stay 
 	await control('lock low')
 	await start()
 	await emit('agent_end')
-	assert.deepEqual(menus[1], ['astra_low', 'sol_low'])
+	assert.deepEqual(menus[1], ['astra_low', 'sol_low', 'deepseek_low'])
 })
 
 void test('registry failure skips dispatch and preserves current effort', async (t) => {
