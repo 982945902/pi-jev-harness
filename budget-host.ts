@@ -2,7 +2,17 @@ import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import { restore } from './budget-commands.ts'
 import type { Meter } from './budget-progress.ts'
-import { groups, levels, type Family, type Preferences, type Target } from './budget-types.ts'
+import {
+	automatic,
+	familyIds,
+	groups,
+	levels,
+	providers,
+	type Family,
+	type Level,
+	type Preferences,
+	type Target
+} from './budget-types.ts'
 
 export type BudgetApi = Pick<
 	ExtensionAPI,
@@ -19,14 +29,18 @@ export type BudgetApi = Pick<
 
 const entryType = 'jev-budget-v1'
 
-const families = Object.keys(groups).filter((key): key is Family => Object.hasOwn(groups, key))
+const families = familyIds
+
+function matchesModel(model: { provider: string; id: string }, family: Family) {
+	return model.provider === providers[family] && model.id === groups[family]
+}
 
 export type Snapshot = Target & { auto: boolean }
 
 export function current(pi: BudgetApi, ctx: ExtensionContext): Snapshot | undefined {
 	const m = ctx.models.current()
-	if (ctx.agent.kind !== 'main' || m?.provider !== 'foldport') return
-	const model = families.find((f) => groups[f] === m.id)
+	if (ctx.agent.kind !== 'main' || !m) return
+	const model = families.find((f) => matchesModel(m, f))
 	const activeLevel = String(pi.getThinkingLevel())
 	const effort = levels.find((l) => l === activeLevel)
 	if (!model || !effort) return
@@ -39,9 +53,57 @@ export function same(a: Snapshot | undefined, b: Snapshot) {
 	return a?.model === b.model && a.effort === b.effort && a.auto === b.auto
 }
 
+export function adjustmentEfforts(ctx: ExtensionContext, prefs: Preferences, before: Target) {
+	const model = (automatic(prefs.mode) ? prefs.lock.model : undefined) ?? before.model
+	return combinations(ctx, { model }).map((target) => target.effort)
+}
+
 export function inventory(ctx: ExtensionContext) {
 	const models = ctx.models.list()
-	return families.filter((f) => models.some((m) => m.provider === 'foldport' && m.id === groups[f]))
+	return families.filter((f) => models.some((m) => matchesModel(m, f)))
+}
+
+export function validTarget(
+	ctx: ExtensionContext,
+	before: Target,
+	fixed: Partial<Target>,
+	direct = false
+) {
+	const model = fixed.model ?? before.model
+	const target = direct ? { model, ...(fixed.effort && { effort: fixed.effort }) } : fixed
+	return (
+		(!fixed.model || inventory(ctx).includes(fixed.model)) && combinations(ctx, target).length > 0
+	)
+}
+
+export function validBudgetTarget(
+	ctx: ExtensionContext,
+	before: Target,
+	lock: Partial<Target>,
+	once: Partial<Target> | undefined,
+	active: boolean
+) {
+	if (active && (lock.model || lock.effort) && !validTarget(ctx, before, lock)) return false
+	if (!once) return true
+	return validTarget(ctx, before, { ...(active ? lock : {}), ...once }, true)
+}
+
+export function heldTarget(before: Target, fixed: Partial<Target>, candidates: readonly Target[]) {
+	const model = fixed.model ?? before.model
+	const effort = fixed.effort ?? before.effort
+	const exact = candidates.find((target) => target.model === model && target.effort === effort)
+	if (exact) return exact
+	if (!fixed.effort) {
+		const nearest = nearestCandidate(candidates, model, effort)
+		if (nearest) return nearest
+	}
+	return candidates.find((target) => target.model === model) ?? candidates[0] ?? before
+}
+
+export function nearestCandidate(candidates: readonly Target[], model: Family, effort: Level) {
+	const available = candidates.filter((target) => target.model === model)
+	const index = levels.indexOf(effort)
+	return available.filter((target) => levels.indexOf(target.effort) <= index).at(-1) ?? available[0]
 }
 
 export function combinations(ctx: ExtensionContext, fixed: Partial<Target>) {
@@ -51,7 +113,7 @@ export function combinations(ctx: ExtensionContext, fixed: Partial<Target>) {
 	const targets: Target[] = []
 	for (const model of families) {
 		if (fixed.model && fixed.model !== model) continue
-		const m = models.find((item) => item.provider === 'foldport' && item.id === groups[model])
+		const m = models.find((item) => matchesModel(item, model))
 		if (!m || (m.id !== currentId && (!m.contextWindow || tokens + 4096 > m.contextWindow)))
 			continue
 		for (const effort of levels) {
@@ -146,19 +208,18 @@ export async function apply(
 	if (!same(current(pi, ctx), before)) return false
 	const session = ctx.sessionManager.getSessionId()
 	if (target.model !== before.model) {
-		const selected = ctx.models
-			.list()
-			.find((m) => m.provider === 'foldport' && m.id === groups[target.model])
+		const selected = ctx.models.list().find((m) => matchesModel(m, target.model))
 		if (
 			!selected?.contextWindow ||
 			(ctx.getContextUsage()?.tokens ?? 0) + 4096 > selected.contextWindow
 		)
 			return false
 		if (!(await pi.setModel(selected))) return false
+		const currentModel = ctx.models.current()
 		if (
 			ctx.sessionManager.getSessionId() !== session ||
-			ctx.models.current()?.id !== selected.id ||
-			ctx.models.current()?.provider !== 'foldport'
+			!currentModel ||
+			!matchesModel(currentModel, target.model)
 		)
 			return false
 	}

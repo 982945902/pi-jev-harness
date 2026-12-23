@@ -14,7 +14,8 @@ export const families = {
 	luna: 'GPT-6 Luna, cheapest for mechanical tasks',
 	terra: 'GPT-6.1 Terra, inexpensive local reasoning',
 	sol: 'GPT-6.2 Sol, efficient coding and design',
-	astra: 'GPT-6.3 Astra, strongest for difficult correctness problems, highest cost'
+	astra: 'GPT-6.3 Astra, strongest for difficult correctness problems, highest cost',
+	deepseek: 'DeepSeek V4.1 Flash through OpenCode Go, supports low, high and max effort'
 }
 
 export const effort = {

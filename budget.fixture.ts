@@ -28,6 +28,26 @@ function toolHandlers(events: Map<string, (event: unknown, ctx: unknown) => unkn
 	}
 }
 
+function modelInventory(efforts: readonly string[]) {
+	const ids = ['group/6.3-astra', 'group/6.2-sol', 'group/6-luna']
+	return [
+		...ids.map((id) => ({
+			id,
+			provider: 'foldport',
+			contextWindow: 272000,
+			thinking: { efforts },
+			compat: { supportsConfigurationUpdate: true }
+		})),
+		{
+			id: 'opencode-go/deepseek-v4.1-flash',
+			provider: 'foldport',
+			contextWindow: 1_000_000,
+			thinking: { efforts: ['low', 'high', 'max'] },
+			compat: { supportsConfigurationUpdate: true }
+		}
+	]
+}
+
 function host() {
 	const events = new Map<string, (event: unknown, ctx: unknown) => unknown>()
 	const logs: unknown[] = []
@@ -38,13 +58,7 @@ function host() {
 	h.telemetry.configure(h.config, 'omp')
 	const history: object[] = [{ type: 'message', message: { role: 'user' } }]
 	const efforts: readonly string[] = levels
-	const m = ['group/6.3-astra', 'group/6.2-sol', 'group/6-luna'].map((id) => ({
-		id,
-		provider: 'foldport',
-		contextWindow: 272000,
-		thinking: { efforts },
-		compat: { supportsConfigurationUpdate: true }
-	}))
+	const m = modelInventory(efforts)
 	const state = { model: m[0]!, effort: 'high', auto: true, fail: false, kind: 'main' }
 	const session = { id: 'dev' }
 	const ctx = {
@@ -83,7 +97,7 @@ function host() {
 	}
 	// SAFETY: the handlers are invoked below with the event contexts each hook requires.
 	registerBudget(pi as BudgetApi, h)
-	return { events, state, history, notices, h, logs, recorder, pi, ctx, session }
+	return { events, state, history, notices, h, logs, recorder, pi, ctx, session, models: m }
 }
 
 function fakeJudge(t: TestContext) {
@@ -137,7 +151,7 @@ function fakeJudge(t: TestContext) {
 }
 
 export function fixture(t: TestContext) {
-	const { events, state, history, notices, h, logs, recorder, pi, ctx, session } = host()
+	const { events, state, history, notices, h, logs, recorder, pi, ctx, session, models } = host()
 	const { judge, confidence, menus } = fakeJudge(t)
 	const emit = (name: string, event: unknown = {}) => events.get(name)!(event, ctx)
 	const control = (arg: string) => emit('budget', arg)
@@ -159,6 +173,7 @@ export function fixture(t: TestContext) {
 		control,
 		setSessionId: (id: string) => (session.id = id),
 		state,
+		models,
 		judge,
 		emit,
 		history,
