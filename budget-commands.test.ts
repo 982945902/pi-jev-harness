@@ -21,18 +21,30 @@ void test('policy changes preserve the selected mode and manual constraints', ()
 	assert.deepEqual(command(locked, 'balanced', current), { ...locked, policy: 'balanced' })
 })
 
+void test('advisor consent is bound to the session that enabled it', () => {
+	const optedIn = command(initial, 'advisor', current, 'parent')
+	assert.equal(restore(optedIn, 'parent')?.mode, 'advisor')
+	assert.equal(restore(optedIn, 'child')?.mode, 'off')
+	const locked = command(optedIn, 'lock medium', current)
+	assert.equal(locked.resume, 'advisor')
+	const forked = restore(locked, 'child')
+	assert.equal(forked?.mode, 'off')
+	assert.equal(forked?.resume, undefined)
+	assert.equal(restore(locked, 'parent')?.mode, 'advisor')
+})
+
 void test('replacing a lock releases the other axis and remembers the original mode', () => {
-	for (const mode of ['off', 'shadow', 'auto'] as const) {
-		const start = { ...initial, mode }
+	for (const mode of ['off', 'shadow', 'auto', 'advisor'] as const) {
+		const start = { ...initial, mode, ...(mode === 'advisor' && { advisorSessionId: 'test' }) }
 		const model = command(start, 'lock sol', current)
-		assert.equal(model.mode, 'auto')
+		assert.equal(model.mode, mode === 'advisor' ? 'advisor' : 'auto')
 		assert.deepEqual(model.lock, { model: 'sol' })
 		const effort = command(model, 'lock high', current)
 		assert.deepEqual(effort.lock, { effort: 'high' })
 		const full = command(effort, 'lock sol medium', current)
 		assert.deepEqual(full.lock, current)
 		assert.deepEqual(full, command(start, ' sol\tmedium ', current))
-		const saved = restore(JSON.parse(JSON.stringify(full)))
+		const saved = restore(JSON.parse(JSON.stringify(full)), mode === 'advisor' ? 'test' : undefined)
 		assert.deepEqual(saved, full)
 		assert.deepEqual(command(full, 'unlock', current), start)
 	}
@@ -145,7 +157,8 @@ void test('restoring preferences validates all saved choices and discards unrela
 		{ ...initial, once: { model: 'sol', effort: 1 } },
 		{ ...pending, resume: 'manual' },
 		{ ...initial, resume: 'auto' },
-		{ ...pending, mode: 'off' }
+		{ ...pending, mode: 'off' },
+		{ ...initial, mode: 'advisor', advisorSessionId: 7 }
 	])
 		assert.equal(restore(value), undefined)
 })

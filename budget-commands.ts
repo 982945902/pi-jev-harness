@@ -1,4 +1,5 @@
 import {
+	automatic,
 	groups,
 	levels,
 	type Family,
@@ -10,7 +11,7 @@ import {
 } from './budget-types.ts'
 
 function mode(value: unknown): value is Mode {
-	return value === 'off' || value === 'shadow' || value === 'auto'
+	return value === 'off' || value === 'shadow' || value === 'auto' || value === 'advisor'
 }
 
 function policy(value: unknown): value is Policy {
@@ -35,14 +36,23 @@ function target(first: string | undefined, second?: string): Partial<Target> | u
 	return undefined
 }
 
-export function command(prefs: Preferences, args: string, current: Target): Preferences {
+export function command(
+	prefs: Preferences,
+	args: string,
+	current: Target,
+	sessionId?: string
+): Preferences {
 	const [op, first, second, extra] = args.trim().split(/\s+/, 4)
 	if (first === undefined) {
 		if (policy(op)) return { ...prefs, policy: op }
 		if (mode(op)) {
 			const next = { ...prefs, mode: op }
 			delete next.resume
-			if (op !== 'auto') delete next.once
+			if (op === 'advisor') {
+				if (!sessionId) throw new Error('Advisor requires explicit opt-in in this session.')
+				next.advisorSessionId = sessionId
+			} else delete next.advisorSessionId
+			if (!automatic(op)) delete next.once
 			return next
 		}
 		if (op === 'unlock') {
@@ -69,7 +79,12 @@ export function command(prefs: Preferences, args: string, current: Target): Pref
 		else if (shorthand) choice = target(op, first)
 		if (choice) {
 			if (op === 'once') return { ...prefs, once: choice }
-			return { ...prefs, resume: prefs.resume ?? prefs.mode, mode: 'auto', lock: choice }
+			return {
+				...prefs,
+				resume: prefs.resume ?? prefs.mode,
+				mode: prefs.mode === 'advisor' ? 'advisor' : 'auto',
+				lock: choice
+			}
 		}
 	}
 	throw new Error(
@@ -100,18 +115,30 @@ function savedTarget(value: unknown): value is Partial<Target> {
 	)
 }
 
-export function restore(value: unknown): Preferences | undefined {
+export function restore(value: unknown, sessionId?: string): Preferences | undefined {
 	if (!record(value)) return undefined
-	const { mode: active, policy: selected, lock, once, resume } = value
-	if (!mode(active) || !policy(selected) || !savedTarget(lock)) return undefined
-	const prefs: Preferences = { mode: active, policy: selected, lock: { ...lock } }
+	const { mode: active, policy: selected, lock, once, resume, advisorSessionId } = value
+	if (
+		!mode(active) ||
+		!policy(selected) ||
+		!savedTarget(lock) ||
+		(advisorSessionId !== undefined && typeof advisorSessionId !== 'string')
+	)
+		return undefined
+	const advisorAllowed = typeof sessionId === 'string' && advisorSessionId === sessionId
+	const prefs: Preferences = {
+		mode: active === 'advisor' && !advisorAllowed ? 'off' : active,
+		policy: selected,
+		lock: { ...lock },
+		...(advisorAllowed && { advisorSessionId })
+	}
 	if (once !== undefined) {
 		if (!savedTarget(once) || (!once.model && !once.effort)) return undefined
 		prefs.once = { ...once }
 	}
 	if (resume !== undefined) {
-		if (!mode(resume) || active !== 'auto' || (!lock.model && !lock.effort)) return undefined
-		prefs.resume = resume
+		if (!mode(resume) || !automatic(active) || (!lock.model && !lock.effort)) return undefined
+		if (resume !== 'advisor' || advisorAllowed) prefs.resume = resume
 	}
 	return prefs
 }

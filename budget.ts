@@ -28,7 +28,7 @@ import {
 import { interactions, type Interactions } from './budget-interactions.ts'
 import { ProgressTracker } from './budget-progress.ts'
 import { BudgetQueue } from './budget-queue.ts'
-import type { Preferences, Progress, Target } from './budget-types.ts'
+import { automatic, type Preferences, type Progress, type Target } from './budget-types.ts'
 import type { Harness } from './types.ts'
 
 const defaults: Preferences = { mode: 'off', policy: 'balanced', lock: {} }
@@ -89,7 +89,7 @@ class Controller {
 	show(ctx: ExtensionContext) {
 		const { prefs } = this.state
 		const mode =
-			prefs.mode === 'auto' && prefs.lock.model && prefs.lock.effort ? 'manual' : prefs.mode
+			automatic(prefs.mode) && prefs.lock.model && prefs.lock.effort ? 'manual' : prefs.mode
 		const active = enabled(this.h) && (mode !== 'off' || prefs.once)
 		const now = active ? current(this.pi, ctx) : undefined
 		const u = now ? usage(ctx) : { input: 0, cached: 0 }
@@ -118,17 +118,17 @@ class Controller {
 		if (!ctx.isIdle() || this.busy)
 			return ctx.ui.notify('Wait for the current task to finish.', 'warning')
 		try {
-			const next = command(prefs, op, before)
+			const next = command(prefs, op, before, ctx.sessionManager.getSessionId())
 			const changed = expected && !same(before, expected)
 			const model = next.once?.model ?? next.lock.model
-			if (model && (next.once || next.mode === 'auto') && !inventory(ctx).includes(model))
+			if (model && (next.once || automatic(next.mode)) && !inventory(ctx).includes(model))
 				throw new Error(`Unavailable group ${model}`)
 			if (model && model !== before.model)
 				ctx.ui.notify(
 					'Switching groups may rebuild the prompt cache. Use /budget cancel for a pending once.',
 					'warning'
 				)
-			if (next.mode !== 'auto' && baseline && expected && same(before, expected)) {
+			if (!automatic(next.mode) && baseline && expected && same(before, expected)) {
 				if (!(await apply(this.pi, ctx, before, baseline)))
 					throw new Error('Cannot restore the prior model. Select it manually.')
 			}
@@ -136,7 +136,7 @@ class Controller {
 			this.state = {
 				prefs: next,
 				expected: now,
-				baseline: next.mode === 'auto' ? (!changed && baseline) || now : undefined
+				baseline: automatic(next.mode) ? (!changed && baseline) || now : undefined
 			}
 			this.stopReview()
 			this.previous = undefined
@@ -177,7 +177,7 @@ class Controller {
 		if (!before) return
 		const state = this.state
 		const { prefs, expected } = state
-		if (expected && !same(expected, before) && (prefs.mode === 'auto' || input.once)) {
+		if (expected && !same(expected, before) && (automatic(prefs.mode) || input.once)) {
 			this.stopReview()
 			this.state = { prefs: { ...defaults, policy: prefs.policy } }
 			saveState(this.pi, this.state)
@@ -195,7 +195,7 @@ class Controller {
 		if (!progress)
 			this.feedback =
 				input.once ||
-				(prefs.mode === 'auto' && prefs.lock.model && prefs.lock.effort) ||
+				(automatic(prefs.mode) && prefs.lock.model && prefs.lock.effort) ||
 				input.text.length > 4000
 					? undefined
 					: interactions(ctx, input.text, input.startedAt)
@@ -241,7 +241,7 @@ class Controller {
 			this.handoff = beginCorrection(this.pi, ctx, before, prefs, d, review)
 		}
 		const { target } = d
-		const active = !!input.once || prefs.mode === 'auto'
+		const active = !!input.once || automatic(prefs.mode)
 		let applied = false
 		if (active) {
 			if (input.once) state.back = before
@@ -355,7 +355,7 @@ export function registerBudget(pi: BudgetApi, h: Harness) {
 		)
 	)
 	pi.registerCommand('budget', {
-		description: 'Budget mode, policy, lock, once, up/down or status',
+		description: 'Budget mode (auto, advisor, shadow, off), policy, lock, once, up/down or status',
 		handler: (args, ctx) => controller.control(args, ctx)
 	})
 	const reset = (_event: unknown, ctx: ExtensionContext) => controller.reset(ctx)
