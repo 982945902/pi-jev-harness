@@ -1,26 +1,7 @@
-export const familyIds = ['astra', 'sol', 'luna', 'terra', 'deepseek'] as const
+import type { Family, Level } from './budget-groups.ts'
 
-export type Family = (typeof familyIds)[number]
-
-export const groups: Record<Family, string> = {
-	astra: 'group/6.3-astra',
-	sol: 'group/6.2-sol',
-	luna: 'group/6-luna',
-	terra: 'group/6.1-terra',
-	deepseek: 'opencode-go/deepseek-v4.1-flash'
-}
-
-export const levels = ['low', 'medium', 'high', 'xhigh', 'max'] as const
-
-export const providers: Record<Family, string> = {
-	astra: 'foldport',
-	sol: 'foldport',
-	luna: 'foldport',
-	terra: 'foldport',
-	deepseek: 'foldport'
-}
-
-export type Level = (typeof levels)[number]
+export { familyIds, levels } from './budget-groups.ts'
+export type { Family, Level } from './budget-groups.ts'
 
 export type Policy = 'economy' | 'balanced' | 'quality'
 

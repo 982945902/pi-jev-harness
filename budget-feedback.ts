@@ -1,6 +1,7 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import type { Decision, ReviewContext } from './budget-decision.ts'
+import { budgetModels, groupGuidance } from './budget-groups.ts'
 import {
 	combinations,
 	current,
@@ -71,10 +72,12 @@ export function registerRounds(
 
 export function correctionPrompt(ctx: ExtensionContext, prefs: Preferences, handoff: Handoff) {
 	const { before, review } = handoff
-	const choices = combinations(ctx, prefs.lock).map((t) => `${t.model}/${t.effort}`)
+	const targets = combinations(ctx, prefs.lock)
+	const choices = targets.map((target) => `${target.model}/${target.effort}`)
+	const guidance = groupGuidance([...new Set(targets.map((target) => target.model))])
 	const content = [
 		'This notice applies only to the user request immediately above it. Ignore it for all later user requests. Check whether the user is correcting an earlier result. If so, identify the mismatch, correct the work and verify the requested outcome without making the user repeat instructions. Preserve all permission boundaries. If this is not a correction, proceed normally without calling jev_budget.',
-		`You decide the model and effort for this correction. Current ${before.model}/${before.effort}, preference ${prefs.policy}, context ${review.contextTokens ?? 'unknown'} tokens. Eligible pairs: ${choices.join(', ')}.`,
+		`You decide the model and effort for this correction. Current ${before.model}/${before.effort}, preference ${prefs.policy}, context ${review.contextTokens ?? 'unknown'} tokens. Eligible pairs: ${choices.join(', ')}. ${guidance}`,
 		'If the current capability is insufficient, call jev_budget once with your chosen model and effort before further work. Prefer raising effort on the same model when adequate. Changing models may rebuild the prompt cache. The choice applies to the next inference within this task. If the current pair is sufficient, proceed directly. Do not ask the user to select a model.'
 	].join('\n')
 	return {
@@ -145,7 +148,12 @@ export function confirmedSelection(
 }
 
 export function correctionSchema(z: BudgetApi['zod']) {
-	return z.object({ model: z.enum(familyIds), effort: z.enum(levels) }).strict()
+	return z
+		.object({ model: z.enum(familyIds), effort: z.enum(levels) })
+		.strict()
+		.refine((target) =>
+			budgetModels[target.model].efforts.some((effort) => effort === target.effort)
+		)
 }
 
 export function registerFeedback(

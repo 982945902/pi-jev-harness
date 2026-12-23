@@ -3,21 +3,21 @@ import test from 'node:test'
 
 import { fixture } from './budget.fixture.ts'
 
-void test('auto can switch to Magpie DeepSeek V4.1 Flash and restrict its effort menu', async (t) => {
-	const { start, control, state, models, confidence, menus, notices, emit } = fixture(t)
-	confidence.choice = 'deepseek_high'
+void test('automatic menus stay in one group; explicit choices may cross groups', async (t) => {
+	const { start, control, emit, state, menus, confidence, notices } = fixture(t)
+	confidence.choice = 'astra_medium'
 	await control('auto')
 	await start()
-	assert.equal(state.model.provider, 'foldport')
+	assert.equal(state.model.id, 'group/6.3-astra')
+	assert.equal(state.effort, 'medium')
+	assert.equal(menus[0]?.filter((choice) => choice.startsWith('deepseek_')).length, 0)
+	assert.equal(menus[0]?.length, 15)
+	await emit('agent_end')
+	await control('once deepseek high')
+	await start()
 	assert.equal(state.model.id, 'opencode-go/deepseek-v4.1-flash')
 	assert.equal(state.effort, 'high')
-	assert.deepEqual(
-		menus.at(-1)?.filter((choice) => choice.startsWith('deepseek_')),
-		['deepseek_low', 'deepseek_high', 'deepseek_max']
-	)
-	assert.ok(models.some((model) => model.id === 'opencode-go/deepseek-v4.1-flash'))
 	await emit('agent_end')
-	await control('off')
 	await control('lock deepseek medium')
 	assert.match(notices.at(-1) ?? '', /Unavailable model or effort deepseek/)
 })

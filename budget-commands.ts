@@ -1,14 +1,5 @@
-import {
-	automatic,
-	groups,
-	levels,
-	type Family,
-	type Level,
-	type Mode,
-	type Policy,
-	type Preferences,
-	type Target
-} from './budget-types.ts'
+import { familyIds, levels, type Family, type Level } from './budget-groups.ts'
+import { automatic, type Mode, type Policy, type Preferences, type Target } from './budget-types.ts'
 
 function mode(value: unknown): value is Mode {
 	return value === 'off' || value === 'shadow' || value === 'auto' || value === 'advisor'
@@ -19,7 +10,7 @@ function policy(value: unknown): value is Policy {
 }
 
 function family(value: unknown): value is Family {
-	return typeof value === 'string' && Object.hasOwn(groups, value)
+	return typeof value === 'string' && familyIds.some((id) => id === value)
 }
 
 function level(value: unknown): value is Level {

@@ -1,51 +1,59 @@
 import type { TestContext } from 'node:test'
 import * as zod from '@oh-my-pi/omptype/zod'
 
+import { budgetModels, familyIds } from './budget-groups.ts'
 import type { BudgetApi } from './budget-host.ts'
-import { levels } from './budget-types.ts'
 import { registerBudget } from './budget.ts'
 import { testHarness } from './hooks.fixture.ts'
 import { observer } from './telemetry.fixture.ts'
 
-function toolHandlers(events: Map<string, (event: unknown, ctx: unknown) => unknown>) {
-	return {
-		registerTool(def: {
-			name: string
-			execute: (
-				id: string,
-				args: unknown,
-				signal: AbortSignal | undefined,
-				update: undefined,
-				ctx: unknown
-			) => unknown
-		}) {
-			events.set(def.name, (value, context) => {
-				// SAFETY: only tests construct these typed host invocations.
-				const { id, args, signal } = value as { id: string; args: unknown; signal?: AbortSignal }
-				return def.execute(id, args, signal, undefined, context)
-			})
-		}
-	}
+type TestModel = {
+	id: string
+	provider: string
+	contextWindow: number
+	thinking: { efforts: readonly string[] }
+	compat: { supportsConfigurationUpdate: boolean }
 }
 
-function modelInventory(efforts: readonly string[]) {
-	const ids = ['group/6.3-astra', 'group/6.2-sol', 'group/6-luna']
-	return [
-		...ids.map((id) => ({
-			id,
-			provider: 'foldport',
-			contextWindow: 272000,
-			thinking: { efforts },
+function toolHandlers(events: Map<string, (event: unknown, ctx: unknown) => unknown>) {
+	const registerTool: BudgetApi['registerTool'] = (def) => {
+		events.set(def.name, (value, context) => {
+			// SAFETY: these fixture calls provide the `id`, `args` and optional signal fields.
+			const { id, args, signal } = value as { id: string; args: unknown; signal?: AbortSignal }
+			// SAFETY: the test request uses the schema registered by this tool.
+			const parsedArgs = args as never
+			// SAFETY: the test harness passes the context object expected by budget tool handlers.
+			const eventCtx = context as never
+			return def.execute(id, parsedArgs, signal, undefined, eventCtx)
+		})
+	}
+	return { registerTool }
+}
+
+function commandRegistration(
+	events: Map<string, (event: unknown, ctx: unknown) => unknown>
+): BudgetApi['registerCommand'] {
+	return (name, options) =>
+		events.set(name, (args, eventCtx) => {
+			// SAFETY: the test adapter passes only its known command string and fixture context.
+			return options.handler(String(args), eventCtx as never)
+		})
+}
+
+function modelInventory(): TestModel[] {
+	return familyIds
+		.filter((family) => family !== 'terra')
+		.map((family) => ({
+			id: budgetModels[family].id,
+			provider: budgetModels[family].provider,
+			contextWindow: family === 'deepseek' ? 1_000_000 : 272000,
+			thinking: { efforts: budgetModels[family].efforts },
 			compat: { supportsConfigurationUpdate: true }
-		})),
-		{
-			id: 'opencode-go/deepseek-v4.1-flash',
-			provider: 'foldport',
-			contextWindow: 1_000_000,
-			thinking: { efforts: ['low', 'high', 'max'] },
-			compat: { supportsConfigurationUpdate: true }
-		}
-	]
+		}))
+}
+
+function initialState(models: TestModel[]) {
+	return { model: models[0]!, effort: 'high', auto: true, fail: false, kind: 'main' }
 }
 
 function host() {
@@ -57,9 +65,11 @@ function host() {
 	h.telemetry = recorder.telemetry
 	h.telemetry.configure(h.config, 'omp')
 	const history: object[] = [{ type: 'message', message: { role: 'user' } }]
-	const efforts: readonly string[] = levels
-	const m = modelInventory(efforts)
-	const state = { model: m[0]!, effort: 'high', auto: true, fail: false, kind: 'main' }
+	const m = modelInventory()
+	const on = (name: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+		events.set(name, handler)
+	}
+	const state = initialState(m)
 	const session = { id: 'dev' }
 	const ctx = {
 		agent: {
@@ -74,29 +84,31 @@ function host() {
 		getContextUsage: () => ({ tokens: 1024 }),
 		ui: { notify: (s: string) => notices.push(s) }
 	}
+	const registerCommand = commandRegistration(events)
 	const pi = {
 		zod,
 		getActiveTools: () => ['jev_budget'],
 		...toolHandlers(events),
-		on: (name: string, handler: (e: unknown, ctx: unknown) => unknown) => events.set(name, handler),
-		registerCommand: (name: string, cmd: { handler: (e: unknown, ctx: unknown) => unknown }) =>
-			events.set(name, cmd.handler),
-		getThinkingLevel: () => state.effort,
+		// SAFETY: tests invoke stored handlers with the event context they declare.
+		on: on as BudgetApi['on'],
+		registerCommand,
+		// SAFETY: the fixture stores only valid OMP effort strings in state.effort.
+		getThinkingLevel: () => state.effort as ReturnType<BudgetApi['getThinkingLevel']>,
 		setThinkingLevel: (v: string) => {
 			state.auto = v === 'auto'
 			state.effort = state.auto ? 'high' : v
 			history.push({ type: 'thinking_level_change', configured: v })
 		},
-		setModel: async (next: typeof state.model) => {
-			if (state.fail) return false
-			state.model = next
+		setModel: async (next: unknown) => {
+			if (state.fail || !next || typeof next !== 'object' || !('id' in next)) return false
+			// SAFETY: test calls pass a model returned by this fixture's model registry.
+			state.model = next as TestModel
 			return true
 		},
 		appendEntry: (customType: string, data: unknown) =>
 			history.push({ type: 'custom', customType, data: structuredClone(data) })
 	}
-	// SAFETY: the handlers are invoked below with the event contexts each hook requires.
-	registerBudget(pi as BudgetApi, h)
+	registerBudget(pi, h)
 	return { events, state, history, notices, h, logs, recorder, pi, ctx, session, models: m }
 }
 
