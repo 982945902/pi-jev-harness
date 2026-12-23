@@ -1,18 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import { restore } from './budget-commands.ts'
-import type { Meter } from './budget-progress.ts'
 import {
-	automatic,
+	budgetModels,
 	familyIds,
-	groups,
+	groupFor,
 	levels,
-	providers,
 	type Family,
-	type Level,
-	type Preferences,
-	type Target
-} from './budget-types.ts'
+	type Level
+} from './budget-groups.ts'
+import type { Meter } from './budget-progress.ts'
+import { automatic, type Preferences, type Target } from './budget-types.ts'
 
 export type BudgetApi = Pick<
 	ExtensionAPI,
@@ -29,10 +27,9 @@ export type BudgetApi = Pick<
 
 const entryType = 'jev-budget-v1'
 
-const families = familyIds
-
 function matchesModel(model: { provider: string; id: string }, family: Family) {
-	return model.provider === providers[family] && model.id === groups[family]
+	const configured = budgetModels[family]
+	return model.provider === configured.provider && model.id === configured.id
 }
 
 export type Snapshot = Target & { auto: boolean }
@@ -40,7 +37,7 @@ export type Snapshot = Target & { auto: boolean }
 export function current(pi: BudgetApi, ctx: ExtensionContext): Snapshot | undefined {
 	const m = ctx.models.current()
 	if (ctx.agent.kind !== 'main' || !m) return
-	const model = families.find((f) => matchesModel(m, f))
+	const model = familyIds.find((f) => matchesModel(m, f))
 	const activeLevel = String(pi.getThinkingLevel())
 	const effort = levels.find((l) => l === activeLevel)
 	if (!model || !effort) return
@@ -60,7 +57,7 @@ export function adjustmentEfforts(ctx: ExtensionContext, prefs: Preferences, bef
 
 export function inventory(ctx: ExtensionContext) {
 	const models = ctx.models.list()
-	return families.filter((f) => models.some((m) => matchesModel(m, f)))
+	return familyIds.filter((f) => models.some((m) => matchesModel(m, f)))
 }
 
 export function validTarget(
@@ -107,16 +104,22 @@ export function nearestCandidate(candidates: readonly Target[], model: Family, e
 }
 
 export function combinations(ctx: ExtensionContext, fixed: Partial<Target>) {
-	const models = ctx.models.list()
+	const registered = ctx.models.list()
+	const currentModel = ctx.models.current()
+	const currentFamily =
+		currentModel && familyIds.find((family) => matchesModel(currentModel, family))
+	const activeModel = fixed.model ?? currentFamily
+	const group = activeModel ? groupFor(activeModel) : undefined
+	if (!group) return []
 	const tokens = ctx.getContextUsage()?.tokens ?? 0
-	const currentId = ctx.models.current()?.id
+	const currentId = currentModel?.id
 	const targets: Target[] = []
-	for (const model of families) {
+	for (const model of group.models) {
 		if (fixed.model && fixed.model !== model) continue
-		const m = models.find((item) => matchesModel(item, model))
+		const m = registered.find((item) => matchesModel(item, model))
 		if (!m || (m.id !== currentId && (!m.contextWindow || tokens + 4096 > m.contextWindow)))
 			continue
-		for (const effort of levels) {
+		for (const effort of budgetModels[model].efforts) {
 			if (fixed.effort && fixed.effort !== effort) continue
 			if (m.thinking?.efforts?.some((e) => String(e) === effort)) targets.push({ model, effort })
 		}
@@ -164,7 +167,7 @@ function snapshot(value: unknown): Snapshot | undefined {
 		!('effort' in value)
 	)
 		return
-	const model = families.find((f) => f === value.model)
+	const model = familyIds.find((f) => f === value.model)
 	const effort = levels.find((l) => l === value.effort)
 	if (model && effort) return { model, effort, auto: value.auto }
 }

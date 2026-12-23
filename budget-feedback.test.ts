@@ -15,10 +15,13 @@ void test('correction tool schema includes DeepSeek', () => {
 		model: 'deepseek',
 		effort: 'max'
 	})
+	assert.throws(() => schema.parse({ model: 'deepseek', effort: 'medium' }))
 })
 
 void test('a correction accepts a supported DeepSeek pair and rejects an unavailable effort', async (t) => {
-	const { control, confidence, emit, state } = fixture(t)
+	const { control, confidence, emit, state, models } = fixture(t)
+	state.model = models.find((model) => model.id === 'opencode-go/deepseek-v4.1-flash')!
+	state.effort = 'low'
 	await control('auto')
 	confidence.correction = true
 	const prompt = '先前纠正的任务仍未完成，请继续修正。'
@@ -35,6 +38,22 @@ void test('a correction accepts a supported DeepSeek pair and rejects an unavail
 	await emit('tool_result', { ...result, toolCallId: 'pick' })
 	assert.equal(state.model.id, 'opencode-go/deepseek-v4.1-flash')
 	assert.equal(state.effort, 'high')
+})
+
+void test('correction choices cannot cross from the GPT group to DeepSeek', async (t) => {
+	const { control, confidence, emit } = fixture(t)
+	await control('auto')
+	confidence.correction = true
+	const prompt = '前一个实现不正确，请重做。'
+	await emit('input', { source: 'interactive', text: prompt })
+	await emit('before_agent_start', { prompt })
+	await emit('agent_start')
+	await emit('message_start', { message: { role: 'user', content: prompt } })
+	await emit('message_end', step('pick'))
+	await assert.rejects(
+		async () => emit('jev_budget', { id: 'pick', args: { model: 'deepseek', effort: 'high' } }),
+		/unavailable/
+	)
 })
 
 void test('correction handoff with a model-only DeepSeek lock applies a supported pair', async (t) => {

@@ -1,6 +1,7 @@
 import type { ExtensionContext } from '@oh-my-pi/pi-coding-agent'
 
 import { judgeAdvisor } from './budget-advisor.ts'
+import { budgetModels } from './budget-groups.ts'
 import { combinations, heldTarget, nearestCandidate, type Snapshot } from './budget-host.ts'
 import type { Interactions } from './budget-interactions.ts'
 import { BudgetFailure, failures, judgeBudget, type JudgeInfo } from './budget-judge.ts'
@@ -109,8 +110,6 @@ export async function decide(
 	}
 }
 
-const family = { luna: 1, terra: 2, sol: 3, astra: 4, deepseek: 5 }
-
 function signalMetrics(s: Signals | undefined) {
 	if (!s) return {}
 	return {
@@ -201,8 +200,8 @@ export function record(
 		fallback: !!d.failure || d.reason === 'unavailable' || d.reason === 'apply-failed',
 		...(d.failure && { judge_failure: failures[d.failure] }),
 		manual: d.reason === 'lock' || d.reason === 'once',
-		current_model: family[before.model],
-		selected_model: family[d.target.model],
+		current_model: budgetModels[before.model].code,
+		selected_model: budgetModels[d.target.model].code,
 		current_effort: levels.indexOf(before.effort) + 1,
 		selected_effort: levels.indexOf(d.target.effort) + 1,
 		...(d.reason === 'assistant' && { assistant_choice: true }),
