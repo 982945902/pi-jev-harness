@@ -78,6 +78,10 @@ void test('shadow selection observes accepted OMP work without waiting or hiding
 	await emit('message_start', { message: { role: 'user' } })
 	assert.deepEqual(requests, [['use_deploy', 'use_lookup']])
 	assert.deepEqual(active, initial)
+	const requestId = 'a'.repeat(24)
+	await emit('after_provider_response', { headers: { 'X-Foldport-Request-ID': requestId } })
+	await emit('after_provider_response', { headers: { 'x-foldport-request-id': requestId } })
+	await emit('after_provider_response', { headers: { 'x-foldport-request-id': 'unrelated' } })
 	for (const toolName of ['read', 'lookup', 'lookup'])
 		await emit('tool_execution_end', { toolName, isError: false })
 	await emit('agent_end', { willContinue: true })
@@ -99,6 +103,8 @@ void test('shadow selection observes accepted OMP work without waiting or hiding
 			{
 				what: 'tool_selection_shadow',
 				sessionId: 'trial',
+				requestIds: [requestId],
+				candidateNames: ['deploy', 'lookup'],
 				active: initial.length,
 				candidates: 2,
 				shortlisted: 2,

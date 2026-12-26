@@ -100,6 +100,11 @@ function registerTurn(
 		selection.finish(h)
 		return reset()
 	})
+	if (host === 'omp') {
+		pi.on('after_provider_response', (event, ctx) => {
+			selection.observeResponse(ctx.sessionManager.getSessionId(), event.headers)
+		})
+	}
 	pi.on('message_end', (event) => evaluation.message(event))
 	pi.on('tool_execution_end', (event) => {
 		selection.observe(event.toolName)

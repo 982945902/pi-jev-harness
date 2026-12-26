@@ -179,6 +179,7 @@ export class ToolSelection {
 	private current?:
 		| {
 				sessionId: string
+				requestIds?: Set<string>
 				mode: 'shadow' | 'canary'
 				applied?: { visible: Set<string>; opened: Set<string> }
 				waitMs?: number
@@ -257,6 +258,7 @@ export class ToolSelection {
 			const signal = AbortSignal.any(signals)
 			this.current = {
 				sessionId: ctx.sessionManager.getSessionId(),
+				...(mode === 'shadow' && { requestIds: new Set<string>() }),
 				mode,
 				controller,
 				actual: new Set(),
@@ -347,6 +349,15 @@ export class ToolSelection {
 		return { ...prediction, cacheHit: false }
 	}
 
+	observeResponse(sessionId: string, headers: Record<string, string>) {
+		const turn = this.current
+		if (turn?.sessionId !== sessionId || !turn.requestIds) return
+		for (const [name, value] of Object.entries(headers)) {
+			if (name.toLowerCase() === 'x-foldport-request-id' && /^[a-f0-9]{24}$/.test(value))
+				turn.requestIds.add(value)
+		}
+	}
+
 	observe(name: string) {
 		this.current?.actual.add(name)
 	}
@@ -388,6 +399,7 @@ export class ToolSelection {
 						: 0
 				}),
 				sessionId,
+				...(turn.requestIds && { requestIds: [...turn.requestIds], candidateNames: [...available] }),
 				active: inventory.size,
 				candidates: available.size,
 				shortlisted: shortlisted.size,
