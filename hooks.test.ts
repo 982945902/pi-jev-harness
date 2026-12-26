@@ -50,6 +50,83 @@ function fixture(t: TestContext, delegate = true, host: 'pi' | 'omp' = 'omp') {
 	return { calls, scores, active, notices, logs, h, start, emit, ctx, api, evaluation }
 }
 
+void test('shadow selection observes accepted OMP work without waiting or hiding tools', async (t) => {
+	const { h, active, start, emit, logs } = fixture(t, false)
+	h.config.toolSelection = 'shadow'
+	h.config.route = false
+	h.config.prefetch = false
+	active.push('lookup', 'deploy', 'foldport_search')
+	const initial = [...active]
+	const deferred = Promise.withResolvers<Awaited<ReturnType<typeof h.jev>>>()
+	const requests: string[][] = []
+	h.jev = (_what, _state, questions) => {
+		requests.push(Object.keys(questions))
+		return deferred.promise
+	}
+	await start()
+	await start()
+	await emit('agent_start', {})
+	await emit('message_start', { message: { role: 'user' } })
+	assert.deepEqual(requests, [['use_lookup', 'use_deploy']])
+	assert.deepEqual(active, initial)
+	for (const toolName of ['read', 'lookup', 'lookup'])
+		await emit('tool_execution_end', { toolName, isError: false })
+	await emit('agent_end', { willContinue: true })
+	await emit('agent_start', {})
+	for (const toolName of ['deploy', 'new_tool'])
+		await emit('tool_execution_end', { toolName, isError: false })
+	await emit('agent_end', {})
+	deferred.resolve({
+		answers: { use_lookup: { type: 'noul', noul: 0.8 }, use_deploy: { type: 'noul', noul: 0 } },
+		ms: 15,
+		inputTokens: 42
+	})
+	await new Promise((resolve) => setImmediate(resolve))
+	assert.deepEqual(
+		logs.filter(
+			(x) => typeof x === 'object' && x && 'what' in x && x.what === 'tool_selection_shadow'
+		),
+		[
+			{
+				what: 'tool_selection_shadow',
+				sessionId: 'trial',
+				active: initial.length,
+				candidates: 2,
+				actual: ['read', 'lookup', 'deploy', 'new_tool'],
+				outside: ['new_tool'],
+				used: ['lookup', 'deploy'],
+				selected: ['lookup'],
+				ms: 15,
+				tokens: 42,
+				status: 'ok',
+				missed: ['deploy'],
+				recall: 0.5
+			}
+		]
+	)
+})
+
+void test('shadow ignores resets and excludes malformed predictions from recall', async (t) => {
+	const { h, active, start, emit, logs } = fixture(t, false)
+	h.config.toolSelection = 'shadow'
+	h.config.prefetch = false
+	active.push('lookup')
+	await start()
+	await emit('agent_start', {})
+	await emit('session_tree', {})
+	await emit('agent_end', {})
+	await start()
+	await emit('agent_start', {})
+	await emit('agent_end', {})
+	await new Promise((resolve) => setImmediate(resolve))
+	const rows = logs.filter(
+		(x) => typeof x === 'object' && x && 'what' in x && x.what === 'tool_selection_shadow'
+	)
+	assert.equal(rows.length, 1)
+	assert.match(JSON.stringify(rows), /unavailable/)
+	assert.doesNotMatch(JSON.stringify(rows), /recall|startEngine/)
+})
+
 void test('concurrent and sequential replays reuse one turn until the user message is accepted', async (t) => {
 	const { start, emit, calls, h, notices } = fixture(t)
 	const [first, concurrent] = await Promise.all([start(), start()])

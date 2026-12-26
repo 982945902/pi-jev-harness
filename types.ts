@@ -10,6 +10,7 @@ export type Config = {
 	route: boolean
 	autoDelegate: boolean
 	routeStrategy?: 'compact' | 'full'
+	toolSelection?: 'off' | 'shadow'
 	adaptive: boolean
 	reuseContext: boolean
 	prefetch: boolean

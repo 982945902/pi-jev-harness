@@ -356,9 +356,11 @@ export function registerRouting(
 		return pi.setActiveTools(original)
 	}
 	const resetSession = registerLifecycle(router, reset, (ctx) => {
-		if (!pending) return
+		if (!pending) return false
+		const accepted = !!pending.published && !pending.signal?.aborted
 		accept(router, pending, ctx.cwd)
 		pending = undefined
+		return accepted
 	})
 	pi.on('before_agent_start', async (event, ctx) => {
 		const nextScope = JSON.stringify([ctx.sessionManager.getSessionId(), ctx.cwd])

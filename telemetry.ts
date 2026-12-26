@@ -21,6 +21,7 @@ const OPERATIONS = {
 	search_rank: true,
 	executor_step: true,
 	tool_search: true,
+	tool_selection: true,
 	tool_call: true,
 	result: true,
 	verify: true

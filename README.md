@@ -374,12 +374,17 @@ Run in `log` mode for a day first. The log shows what it would have hidden, pre-
 
 ## Config
 
+In OMP, opt into `"toolSelection": "shadow"` to score specialist tools in the background once per accepted user request. Keep the default compact routing strategy for an unbiased sample. Existing routing and permissions still apply. The configured Jev endpoint receives up to 2,000 prompt characters and enabled candidate names with short descriptions. Core tools and Foldport recall stay pinned. Off and tools-only modes skip prediction.
+
+Filter `~/.jev-harness/log.jsonl` for `what == "tool_selection_shadow"`. Compare `selected` with `used` (distinct completed candidate tools, including failed executions). `outside` identifies tools absent at startup. Recall is null when no candidate ran. Exclude unavailable predictions from recall and count their failures separately. `ms` and `tokens` measure the auxiliary call. No tools are hidden by shadow selection.
+
 Optional `~/.pi/agent/jev-harness.json`:
 
 ```json
 {
 	"mode": "on",
 	"route": false,
+	"toolSelection": "off",
 	"autoDelegate": false,
 	"adaptive": true,
 	"reuseContext": false,

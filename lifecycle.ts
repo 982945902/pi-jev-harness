@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 
 import type { ContextMemory } from './context.ts'
 import type { Evaluation } from './evaluation.ts'
+import { ToolSelection } from './selection.ts'
 import { active, type Harness } from './types.ts'
 
 export type Session = {
@@ -15,14 +16,16 @@ export type Session = {
 export function registerLifecycle(
 	session: Session,
 	reset: () => void | Promise<void>,
-	commitStartup: (ctx: ExtensionContext) => void
+	commitStartup: (ctx: ExtensionContext) => boolean
 ) {
 	const { host, h, pi, memory, evaluation } = session
+	const selection = host === 'omp' ? new ToolSelection() : undefined
 	const clearEvidence = () => {
 		memory.clear()
 		h.sent.clear()
 	}
 	const resetSession = () => {
+		selection?.reset()
 		evaluation.reset()
 		h.recent.length = 0
 		h.loopChecked = false
@@ -40,7 +43,14 @@ export function registerLifecycle(
 	})
 	pi.on('session_tree', resetSession)
 	pi.on('session_compact', clearEvidence)
-	registerTurn(session, commitStartup, reset)
+	registerTurn(
+		session,
+		(ctx) => {
+			if (commitStartup(ctx)) selection?.start(h, pi, ctx)
+		},
+		reset,
+		selection
+	)
 	pi.on('tool_result', (event, ctx) => {
 		if (['edit', 'write', 'apply_patch', 'patch', 'delete', 'move'].includes(event.toolName)) {
 			clearEvidence()
@@ -64,7 +74,8 @@ export function registerLifecycle(
 function registerTurn(
 	{ host, h, pi, evaluation }: Session,
 	commitStartup: (ctx: ExtensionContext) => void,
-	reset: () => void | Promise<void>
+	reset: () => void | Promise<void>,
+	selection: ToolSelection | undefined
 ) {
 	pi.on('agent_start', (_event, ctx) => {
 		if (host === 'omp') h.telemetry?.enterLoop()
@@ -80,8 +91,12 @@ function registerTurn(
 		if (host === 'omp') h.telemetry?.leaveLoop(continuing)
 		if (continuing) return
 		if (host === 'omp') evaluation.finish()
+		selection?.finish(h)
 		return reset()
 	})
 	pi.on('message_end', (event) => evaluation.message(event))
-	pi.on('tool_execution_end', (event) => evaluation.tool(event.isError))
+	pi.on('tool_execution_end', (event) => {
+		selection?.observe(event.toolName)
+		evaluation.tool(event.isError)
+	})
 }
