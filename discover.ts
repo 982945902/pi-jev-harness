@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from '@oh-my-pi/pi-coding-agent'
 
 import { noul, THRESHOLDS, type Question, type Result } from './jev.ts'
+import { availableView, terms, toolIdentity, toolService, type CatalogTool } from './selection.ts'
 import { active, DISCOVER_TOOL, short, type Harness, type Mode } from './types.ts'
 
 const REMOTE_LIMIT = 3
@@ -13,31 +14,6 @@ type Rerank = (
 	state: { query: string; tools: Tool[] },
 	questions: Record<string, Question>
 ) => Promise<Result | null>
-
-function terms(text: string): Set<string> {
-	const result = new Set<string>()
-	const separated = text.replace(/(\p{Script=Han}+)/gu, ' $1 ')
-	for (const word of separated.match(/[\p{L}\p{N}]+/gu) ?? []) {
-		if (/^\p{Script=Han}/u.test(word)) {
-			// Adjacent pairs find phrases inside unsegmented sentences without matching lone characters.
-			let previous = ''
-			for (const char of word) {
-				if (previous) result.add(previous + char)
-				previous = char
-			}
-			continue
-		}
-		if (word.length < 2) continue
-		result.add(word.toLowerCase())
-		// Keep BrowserOS searchable as both browseros and browser_os.
-		if (/[a-z0-9][A-Z]|[A-Z]{2}[a-z]/u.test(word)) {
-			for (const part of word.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/u)) {
-				if (part.length > 1) result.add(part.toLowerCase())
-			}
-		}
-	}
-	return result
-}
 
 function summarize(tool: Tool) {
 	return { name: tool.name, description: short(tool.description, 200) }
@@ -69,10 +45,7 @@ function candidates(query: string, inventory: readonly Tool[], names: readonly s
 	for (const tool of inventory) {
 		if (!enabled.has(tool.name)) continue
 		// OMP supplies the server separately. Also recognize qualified names in plain inventories.
-		const server =
-			tool.mcpServerName ??
-			/^mcp__(.+?)__/u.exec(tool.name)?.[1] ??
-			/^mcp__([^_]+)/u.exec(tool.name)?.[1]
+		const server = toolService(tool)
 		const service = server ? terms(server) : undefined
 		const name = terms(tool.name)
 		let description: Set<string> | undefined
@@ -141,36 +114,114 @@ export async function discoverTools(
 	return ranked.map(({ tool }) => tool)
 }
 
-export function registerToolDiscovery(pi: ExtensionAPI, h: Harness): void {
+type ToolView = Pick<ExtensionAPI, 'getActiveTools'> & {
+	getAllTools(): readonly CatalogTool[]
+	setActiveTools(names: string[]): void | Promise<void>
+}
+
+export async function activateFilteredTool(
+	pi: ToolView,
+	h: Harness,
+	name: string,
+	signal?: AbortSignal
+) {
+	const filter = h.toolFilter
+	if (!filter?.hidden.has(name)) return undefined
+	const previous = filter.change
+	await previous
+	signal?.throwIfAborted()
+	if (
+		h.toolFilter !== filter ||
+		filter.change !== previous ||
+		h.config.mode !== 'on' ||
+		(h.config.toolSelection === 'shadow' && !filter.opened)
+	)
+		return undefined
+	const current = pi.getActiveTools()
+	if (!availableView(current, filter.visible) || current.includes(name)) return undefined
+	const tool = pi.getAllTools().find((entry) => entry.name === name)
+	if (!tool || toolIdentity(tool) !== filter.hidden.get(name)) return undefined
+	const next = [...current, name]
+	filter.change = Promise.resolve()
+		.then(() => pi.setActiveTools(next))
+		.finally(() => {
+			if (availableView(pi.getActiveTools(), next)) filter.visible = next
+		})
+		.catch(() => undefined)
+	await filter.change
+	if (h.toolFilter !== filter || filter.visible !== next) return undefined
+	filter.opened?.add(name)
+	return summarize(tool)
+}
+
+export function registerToolDiscovery(
+	pi: ToolView & Pick<ExtensionAPI, 'registerTool' | 'zod'>,
+	h: Harness
+): void {
 	pi.registerTool({
 		name: DISCOVER_TOOL,
 		label: 'Find tools',
 		description:
-			'Find enabled specialist tools for an operation when the available tool or MCP service is unclear. Include the service name if known and describe the action.',
+			'Find enabled specialist tools and tools this harness temporarily hid. To reopen one hidden tool, give its exact name and set activate to true.',
 		loadMode: 'essential',
 		approval: 'read',
-		parameters: pi.zod.object({ query: pi.zod.string().trim().min(1).max(300) }),
-		async execute(_id, { query }, signal, _onUpdate, ctx) {
+		parameters: pi.zod.object({
+			query: pi.zod.string().trim().min(1).max(300),
+			activate: pi.zod.boolean().optional()
+		}),
+		async execute(_id, { query, activate }, signal, _onUpdate, ctx) {
 			signal?.throwIfAborted()
-			const tools = await discoverTools(
-				query,
-				pi.getAllTools(),
-				pi.getActiveTools(),
-				h.config.mode,
-				active(h)
-					? (state, questions) =>
-							h.jev('tool_search', state, questions, ctx, signal ? { signal } : {})
-					: undefined
-			)
+			const activated = activate ? await activateFilteredTool(pi, h, query, signal) : undefined
+			const inventory = pi.getAllTools()
+			const enabled = pi.getActiveTools()
+			const hidden = new Set<string>()
+			const filter = h.toolFilter
+			if (
+				!activated &&
+				filter &&
+				h.config.mode === 'on' &&
+				(h.config.toolSelection !== 'shadow' || filter.opened) &&
+				availableView(enabled, filter.visible)
+			) {
+				const shown = new Set(enabled)
+				for (const tool of inventory) {
+					const identity = filter.hidden.get(tool.name)
+					if (identity !== undefined && !shown.has(tool.name) && identity === toolIdentity(tool))
+						hidden.add(tool.name)
+				}
+			}
+			const tools = activated
+				? [activated]
+				: await discoverTools(
+						query,
+						inventory,
+						[...enabled, ...hidden],
+						h.config.mode,
+						active(h)
+							? (state, questions) =>
+									h.jev('tool_search', state, questions, ctx, signal ? { signal } : {})
+							: undefined
+					)
 			signal?.throwIfAborted()
-			const text = tools.map((tool) => `${tool.name}: ${tool.description}`).join('\n')
+			const hiddenMatches = tools.filter((tool) => hidden.has(tool.name)).map((tool) => tool.name)
+			const text = tools
+				.map(
+					(tool) =>
+						`${tool.name}${hidden.has(tool.name) ? ' (temporarily hidden)' : ''}: ${tool.description}`
+				)
+				.join('\n')
 			return {
-				details: { tools },
+				details: {
+					tools,
+					...(hiddenMatches.length && { hidden: hiddenMatches }),
+					...(activated && { activated: activated.name })
+				},
 				content: [
 					{
 						type: 'text',
-						text:
-							text || 'No matching enabled tools. Try the service name or a more specific action.'
+						text: activated
+							? `Activated ${text}`
+							: text || 'No matching enabled tools. Try the service name or a more specific action.'
 					}
 				]
 			}

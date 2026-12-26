@@ -17,6 +17,7 @@ import {
 import type { Harness } from './types.ts'
 
 export type ReviewContext = {
+	timeoutMs?: number
 	meter: Meter
 	interactions: Interactions | undefined
 	progress?: Progress | undefined
@@ -95,8 +96,8 @@ export async function decide(
 		}
 		verdict =
 			prefs.mode === 'advisor'
-				? await judgeAdvisor(input.text, ctx, menu, signal)
-				: await judgeBudget(input.text, menu, signal)
+				? await judgeAdvisor(input.text, ctx, menu, signal, review.timeoutMs)
+				: await judgeBudget(input.text, menu, signal, review.timeoutMs)
 	} catch (error) {
 		if (!(error instanceof BudgetFailure)) throw error
 		const ms = Math.round(performance.now() - started)

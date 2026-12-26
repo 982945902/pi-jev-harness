@@ -30,6 +30,7 @@ import { interactions, type Interactions } from './budget-interactions.ts'
 import { ProgressTracker } from './budget-progress.ts'
 import { BudgetQueue } from './budget-queue.ts'
 import { automatic, type Preferences, type Progress, type Target } from './budget-types.ts'
+import { operationTimeout } from './loop-guard.ts'
 import type { Harness } from './types.ts'
 
 const defaults: Preferences = { mode: 'off', policy: 'balanced', lock: {} }
@@ -204,6 +205,10 @@ class Controller {
 					? undefined
 					: interactions(ctx, input.text, input.startedAt)
 		const review: ReviewContext = {
+			timeoutMs:
+				prefs.mode === 'advisor'
+					? operationTimeout(this.h.config, 'budget_advisor', 15000)
+					: operationTimeout(this.h.config, 'budget_judge', 1500),
 			meter:
 				steering?.meter ??
 				this.tracker?.meter ??

@@ -2,6 +2,9 @@
 
 Focused tools for OMP with optional [Pi](https://pi.dev) automation. The main model chooses when to search, extract, batch, join or verify evidence. Local operations need no model. [TypeSafe's Jev](https://typesafe.ai) can rank ambiguous candidates or judge a specific claim on request.
 
+`operationTimeoutMs` sets per-operation deadlines in milliseconds (1–120000). For example, `{"operationTimeoutMs":{"tool_selection":2000,"budget_judge":1500,"budget_advisor":15000}}` preserves separate budget deadlines. Missing or invalid values keep the previous deadline.
+
+`loopGuard` defaults to `off`. `warn` checks streamed reasoning for a repeated suffix of at least 4000 characters and four periods. `block` can abort the current generation in on mode. Log mode only records a detection. No reasoning text is logged. Tool loops use the separate result-aware `loop` setting.
 ## OMP budget router
 
 Opt in per main session with `/budget shadow` (observe), `/budget auto` (TypeSafe selection), or `/budget advisor` (DeepSeek direct selection). `/budget status` shows the current model, last recommendation and overrides. `/budget off` returns control to OMP. This feature starts off. It requires `/jev-harness on` and a registered supported target: one of the private `foldport/group/` GPT models or the Foldport `opencode-go/deepseek-v4.1-flash` model route. Automatic choices stay within the current model's group: GPT selects among its sibling models and efforts; DeepSeek selects only its configured effort. Explicit model overrides may switch groups. Other models, Pi and subagents remain outside the router.
@@ -377,6 +380,10 @@ Run in `log` mode for a day first. The log shows what it would have hidden, pre-
 In OMP, opt into `"toolSelection": "shadow"` to score specialist tools in the background once per accepted user request. Keep the default compact routing strategy for an unbiased sample. Existing routing and permissions still apply. The configured Jev endpoint receives up to 2,000 prompt characters and enabled candidate names with short descriptions. Core tools and Foldport recall stay pinned. Off and tools-only modes skip prediction.
 
 Filter `~/.jev-harness/log.jsonl` for `what == "tool_selection_shadow"`. Compare `selected` with `used` (distinct completed candidate tools, including failed executions). `outside` identifies tools absent at startup. Recall is null when no candidate ran. Exclude unavailable predictions from recall and count their failures separately. `ms` and `tokens` measure the auxiliary call. No tools are hidden by shadow selection.
+
+In OMP with the harness on, `/jev-harness selection canary` enables filtering for the current session. `/jev-harness selection off` ends the canary and restores its tool view. The canary preserves core tools, `web_search`, and explicitly named tools. Use `jev_find_tools` with the exact tool name and `activate: true` to reopen a hidden tool for the current turn. The canary restores its view at turn end and clears its opt-in on a session reset. Unavailable or empty predictions leave the active tools available.
+
+The `tool_selection` entries include `requestBytes` for serialized state and questions, separate from the provider-reported `tokens`. `tool_selection_canary` entries record selector wait time, whether the filter applied, tools reopened and subsequently used, and estimated initial schema bytes removed. Use shadow turns to measure recall against the full inventory.
 
 Optional `~/.pi/agent/jev-harness.json`:
 

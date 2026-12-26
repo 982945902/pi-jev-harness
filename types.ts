@@ -11,6 +11,9 @@ export type Config = {
 	autoDelegate: boolean
 	routeStrategy?: 'compact' | 'full'
 	toolSelection?: 'off' | 'shadow'
+	toolSelectionLimit?: number
+	operationTimeoutMs?: Record<string, number>
+	loopGuard?: 'off' | 'warn' | 'block'
 	adaptive: boolean
 	reuseContext: boolean
 	prefetch: boolean
@@ -65,10 +68,17 @@ export type Excerpt = { revision: string; ranges: { start: number; end: number }
 export type Harness = {
 	config: Config
 	toolsOnly?: boolean
+	toolSelectionSession?: string
 	telemetry?: JevTelemetry
 	stats: Stats
 	task: string
 	allTools: string[] | null
+	toolFilter?: {
+		visible: string[]
+		hidden: Map<string, string>
+		change: Promise<void>
+		opened?: Set<string>
+	}
 	recent: RecentCall[]
 	sent: Map<string, Excerpt>
 	loopChecked: boolean
@@ -86,6 +96,8 @@ export type Harness = {
 export const DELEGATE_TOOL = 'jev_delegate'
 
 export const DISCOVER_TOOL = 'jev_find_tools'
+
+export const DEFAULT_TOOL_SELECTION_LIMIT = 24
 
 export const POINT_TOOLS = [
 	'jev_search',

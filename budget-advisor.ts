@@ -18,8 +18,6 @@ const endpoint = 'http://127.0.0.1:3425/v1/chat/completions'
 
 const model = 'opencode-go/deepseek-v4.1-flash'
 
-const timeoutMs = 15_000
-
 const historyChars = 6000
 
 const messageChars = 1500
@@ -181,7 +179,8 @@ export async function judgeAdvisor(
 	text: string,
 	ctx: AdvisorContext,
 	menu: Menu,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	timeoutMs = 15_000
 ): Promise<AdvisorVerdict> {
 	if (
 		signal?.aborted ||

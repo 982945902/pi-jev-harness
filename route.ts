@@ -29,6 +29,7 @@ import {
 	type Prefetch
 } from './prefetch.ts'
 import { projectScope } from './project-path.ts'
+import { availableView, toolIdentity, ToolSelection, toolSelectionCanary } from './selection.ts'
 import { active, DELEGATE_TOOL, short, THRESHOLD_ALWAYS_KEEP, type Harness } from './types.ts'
 
 type Strategy = 'compact' | 'full'
@@ -46,6 +47,7 @@ type Preparation = {
 	route: RouteDecision | null
 	prefetch: Prefetch | null
 	findings: string | null
+	canaryFilter?: RouteDecision['filter']
 }
 
 type Pending = {
@@ -53,6 +55,7 @@ type Pending = {
 	signal: AbortSignal | undefined
 	work: Promise<Preparation>
 	published?: Preparation
+	publication?: Promise<void>
 }
 
 async function prefetch(
@@ -111,15 +114,6 @@ async function prefetch(
 	}
 }
 
-function listedTools(pi: ExtensionAPI, names: string[]) {
-	const enabled = new Set(names)
-	return pi
-		.getAllTools()
-		.flatMap((tool) =>
-			enabled.has(tool.name) ? [{ name: tool.name, description: short(tool.description, 200) }] : []
-		)
-}
-
 async function requestRoute(
 	h: Harness,
 	ctx: ExtensionContext,
@@ -144,7 +138,7 @@ async function requestRoute(
 }
 
 async function route(
-	{ h, pi }: Router,
+	{ h, pi, selection }: Router,
 	ctx: ExtensionContext,
 	prompt: string,
 	names: string[],
@@ -152,8 +146,20 @@ async function route(
 	canDelegate: boolean,
 	strategy: Strategy
 ): Promise<RouteDecision | null> {
-	const tools = strategy === 'full' ? listedTools(pi, names) : undefined
-	const questions = routingQuestions(tools ? names : [])
+	const shortlist =
+		strategy === 'full' && h.config.toolSelection !== 'shadow' && !toolSelectionCanary(h, ctx)
+			? selection.shortlist(
+					pi.getAllTools(),
+					names.filter((name) => !THRESHOLD_ALWAYS_KEEP.includes(name)),
+					prompt,
+					h.config.toolSelectionLimit
+				)
+			: undefined
+	const tools = shortlist?.tools.map(({ name, description }) => ({
+		name,
+		description: short(description, 200)
+	}))
+	const questions = routingQuestions(tools?.map((tool) => tool.name) ?? [])
 	if (canDelegate) questions.delegate_worthwhile = delegateQuestion
 	const state = { prompt, cwd: ctx.cwd, ...(tools && { tools }) }
 	const result = await requestRoute(h, ctx, state, questions, strategy, names.length)
@@ -174,15 +180,24 @@ async function route(
 		judgment?.type === 'noul' &&
 		noulOf(result.answers, 'delegate_worthwhile') >= THRESHOLDS.delegateWorthwhile
 	let note = `kind ${kind.choice} (${kind.confidence.toFixed(2)})`
-	if (kind.choice === 'answer' || !tools) return { kind: kind.choice, note, delegate }
-	const keep = names.filter(
-		(name) =>
-			THRESHOLD_ALWAYS_KEEP.includes(name) ||
-			noulOf(result.answers, `use_${name}`) >= THRESHOLDS.toolNeeded
-	)
+	if (kind.choice === 'answer' || !tools?.length) return { kind: kind.choice, note, delegate }
+	const selected = new Set(THRESHOLD_ALWAYS_KEEP)
+	for (const { name } of tools) {
+		const answer = result.answers[`use_${name}`]
+		if (
+			answer?.type !== 'noul' ||
+			!Number.isFinite(answer.noul) ||
+			answer.noul < 0 ||
+			answer.noul > 1
+		)
+			return { kind: kind.choice, note, delegate }
+		if (answer.noul >= THRESHOLDS.toolNeeded) selected.add(name)
+	}
+	const keep = names.filter((name) => selected.has(name))
 	const hidden = names.filter((name) => !keep.includes(name))
 	if (!preserveTools && keep.length && hidden.length) {
-		note += `, tools ${keep.join(',')} (hidden: ${hidden.join(',')})`
+		const examples = hidden.slice(0, 8).join(',')
+		note += `, tools ${keep.join(',')} (hidden: ${examples}${hidden.length > 8 ? ` and ${hidden.length - 8} more` : ''})`
 		return { kind: kind.choice, note, delegate, filter: { names, keep } }
 	}
 	return { kind: kind.choice, note: `${note}, suggested tools ${keep.join(',')}`, delegate }
@@ -285,25 +300,86 @@ function publish(
 	h: Harness,
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
-	{ route: routed, prefetch: fetched, findings }: Preparation
+	prepared: Preparation,
+	selection: ToolSelection
 ) {
+	const { route: routed, prefetch: fetched, findings, canaryFilter } = prepared
 	const notes = [routed?.note, fetched?.note].filter(Boolean)
 	if (findings) notes.push('delegate returned project findings')
 	const mode = h.toolsOnly ? 'tools' : h.config.mode
 	h.status(ctx, notes.length ? `jev ${notes.join('; ')}` : `jev-harness ${mode}`)
 	if (h.config.mode !== 'on') return
 	if (fetched?.parts.length && ctx.hasUI) ctx.ui.notify(`jev ${fetched.note}`, 'info')
-	if (routed?.filter) {
-		const { names, keep } = routed.filter
+	const requested = canaryFilter ?? routed?.filter
+	if (requested) {
+		const discardFilter = () => {
+			delete prepared.canaryFilter
+			if (routed) delete routed.filter
+		}
+		const { names, keep } = requested
+		if (!availableView(pi.getActiveTools(), names)) {
+			discardFilter()
+			return
+		}
+		const retained = new Set(keep)
+		const baseline = new Set(names)
+		const hidden = new Map(
+			pi
+				.getAllTools()
+				.filter(({ name }) => baseline.has(name) && !retained.has(name))
+				.map((tool) => [tool.name, toolIdentity(tool)])
+		)
+		if (hidden.size + keep.length !== names.length) {
+			discardFilter()
+			return
+		}
+		const opened = canaryFilter ? new Set<string>() : undefined
+		const filter = { visible: keep, hidden, change: Promise.resolve(), ...(opened && { opened }) }
 		h.allTools = names
-		h.stats.toolsHidden += names.length - keep.length
-		return pi.setActiveTools(keep)
+		h.toolFilter = filter
+		filter.change = Promise.resolve().then(async () => {
+			if (
+				h.toolFilter !== filter ||
+				ctx.signal?.aborted ||
+				!availableView(pi.getActiveTools(), names)
+			) {
+				discardFilter()
+				return
+			}
+			const identities = opened
+				? new Map(
+						pi
+							.getAllTools()
+							.filter(({ name }) => baseline.has(name))
+							.map((tool) => [tool.name, toolIdentity(tool)])
+					)
+				: undefined
+			try {
+				await Promise.resolve(pi.setActiveTools(keep))
+				if (availableView(pi.getActiveTools(), keep)) {
+					h.stats.toolsHidden += hidden.size
+					if (opened) selection.markApplied(keep, opened)
+					return
+				}
+			} catch {
+				// A host may reject after partially changing its tool view.
+			}
+			discardFilter()
+			if (!identities) return
+			const current = pi.getActiveTools()
+			if (current.every((name) => baseline.has(name))) {
+				filter.visible = current
+				for (const [name, identity] of identities) hidden.set(name, identity)
+				await restoreTools(pi, names, filter)
+			}
+		})
+		return filter.change
 	}
 }
 
 function contextualize(
 	event: BeforeAgentStartEvent,
-	{ route: routed, prefetch: fetched, findings }: Preparation
+	{ route: routed, prefetch: fetched, findings, canaryFilter }: Preparation
 ) {
 	const context = [fetched?.message]
 	if (findings) {
@@ -312,7 +388,8 @@ function contextualize(
 		)
 	}
 	const message = context.filter(Boolean).join('\n\n')
-	const systemPrompt = routed?.filter ? appendRouteNote(event.systemPrompt, routed.note) : undefined
+	const filterNote = canaryFilter ? 'session tool selection canary' : routed?.filter && routed.note
+	const systemPrompt = filterNote ? appendRouteNote(event.systemPrompt, filterNote) : undefined
 	if (!message && !systemPrompt) return undefined
 	return {
 		...(systemPrompt ? { systemPrompt } : {}),
@@ -335,6 +412,22 @@ function accept({ h, memory, evaluation, host }: Router, pending: Pending, cwd: 
 	}
 }
 
+async function restoreTools(
+	pi: ExtensionAPI,
+	original: string[],
+	filter: NonNullable<Harness['toolFilter']>
+) {
+	const current = pi.getActiveTools()
+	if (!availableView(current, filter.visible)) return
+	const restored = new Set(current)
+	for (const tool of pi.getAllTools()) {
+		const identity = filter.hidden.get(tool.name)
+		if (identity !== undefined && identity === toolIdentity(tool)) restored.add(tool.name)
+	}
+	if (restored.size > current.length)
+		await Promise.resolve(pi.setActiveTools(original.filter((name) => restored.has(name))))
+}
+
 /** OMP may replay the startup hooks before accepting the user message. */
 export function registerRouting(
 	h: Harness,
@@ -344,16 +437,25 @@ export function registerRouting(
 	evaluation = new Evaluation(h)
 ) {
 	const memory = new ContextMemory()
-	const router = { host, h, pi, delegate, memory, evaluation }
+	const router = { host, h, pi, delegate, memory, evaluation, selection: new ToolSelection() }
 	let pending: Pending | undefined
 	let scope: string | undefined
+	let restoration: Promise<void> | undefined
 	const reset = () => {
 		if (pending) h.telemetry?.discardPreparation()
 		pending = undefined
-		if (!h.allTools) return
+		const filter = h.toolFilter
 		const original = h.allTools
+		delete h.toolFilter
 		h.allTools = null
-		return pi.setActiveTools(original)
+		if (!filter || !original) return restoration
+		restoration = filter.change
+			.catch(() => undefined)
+			.then(() => restoreTools(pi, original, filter))
+		const restoring = restoration
+		return restoring.finally(() => {
+			if (restoration === restoring) restoration = undefined
+		})
 	}
 	const resetSession = registerLifecycle(router, reset, (ctx) => {
 		if (!pending) return false
@@ -380,23 +482,49 @@ export function registerRouting(
 			strategy
 		])
 		if (pending?.key !== key || pending.signal?.aborted) {
-			if (pending) await Promise.resolve(reset())
-			pending = { key, signal: ctx.signal, work: prepare(router, event, ctx, strategy) }
+			if (pending || h.toolFilter || restoration) await reset()
+			const preparation = prepare(router, event, ctx, strategy)
+			const canary =
+				host === 'omp' && !event.images?.length && toolSelectionCanary(h, ctx)
+					? router.selection.canary(h, pi, ctx)
+					: undefined
+			const work = canary
+				? Promise.all([preparation, canary]).then(([prepared, filter]) => {
+						if (filter) prepared.canaryFilter = filter
+						return prepared
+					})
+				: preparation
+			pending = { key, signal: ctx.signal, work }
 		} else h.stats.replays++
 		const turn = pending
 		const prepared = await turn.work
 		if (ctx.signal?.aborted || turn !== pending || turn.signal?.aborted) return undefined
-		if (!turn.published) {
-			turn.published = prepared
-			await Promise.resolve(publish(h, pi, ctx, prepared))
+		turn.publication ??= Promise.resolve(publish(h, pi, ctx, prepared, router.selection))
+		try {
+			await turn.publication
+		} catch (error) {
+			if (turn === pending && h.toolFilter?.opened) {
+				await reset()
+				h.log({ what: 'tool_selection_canary', status: 'restored_after_error' })
+				return undefined
+			}
+			throw error
 		}
+		if (ctx.signal?.aborted || turn !== pending || turn.signal?.aborted) {
+			if (turn === pending && prepared.canaryFilter) await reset()
+			return undefined
+		}
+		turn.published = prepared
 		return h.config.mode === 'on' ? contextualize(event, prepared) : undefined
 	})
-	return resetSession
+	return () => {
+		scope = undefined
+		return resetSession()
+	}
 }
 
 function appendRouteNote(prompt: string, note: string): string
 function appendRouteNote(prompt: string | string[], note: string): string | string[] {
-	const guidance = `jev-harness routed this turn: ${note}. Tools not listed are hidden for this turn; say so if you need one.`
+	const guidance = `jev-harness routed this turn: ${note}. On OMP, use jev_find_tools with an exact hidden tool name and activate: true to reopen it for this turn.`
 	return Array.isArray(prompt) ? [...prompt, guidance] : `${prompt}\n\n${guidance}`
 }

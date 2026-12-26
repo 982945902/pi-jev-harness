@@ -2,12 +2,14 @@ import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import type { Config } from './types.ts'
+import { DEFAULT_TOOL_SELECTION_LIMIT, type Config } from './types.ts'
 
 export const DEFAULTS: Readonly<Config> = {
 	mode: 'on',
 	route: false,
 	autoDelegate: false,
+	toolSelection: 'off',
+	toolSelectionLimit: DEFAULT_TOOL_SELECTION_LIMIT,
 	adaptive: true,
 	reuseContext: false,
 	prefetch: false,

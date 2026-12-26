@@ -21,6 +21,7 @@ import { registerExecutor } from './execute.ts'
 import { registerExtract } from './extract.ts'
 import { registerJevGrep } from './grep.ts'
 import { ask } from './jev.ts'
+import { operationTimeout, registerLoopGuard } from './loop-guard.ts'
 import { registerReadMany } from './read-many.ts'
 import { registerRouting } from './route.ts'
 import { registerSearch } from './search.ts'
@@ -28,7 +29,7 @@ import { JevTelemetry, recordCall } from './telemetry.ts'
 import { registerTimeline } from './timeline.ts'
 import { onToolCall, onToolResult } from './tools.ts'
 import { registerTrace } from './trace.ts'
-import { Stats, type Config, type Harness } from './types.ts'
+import { active, Stats, type Config, type Harness } from './types.ts'
 import { registerVerify } from './verify.ts'
 
 const BENCH_LOG = process.env.PI_JEV_BENCH_LOG
@@ -69,15 +70,17 @@ function createJevClient(config: Config, stats: Stats, telemetry: JevTelemetry):
 	return async (what, state, questions, ctx, options) => {
 		const started = performance.now()
 		const signal = options?.signal ?? ctx.signal
+		const timeoutMs = operationTimeout(config, what)
 		const metrics = {
 			...options?.metrics,
 			sessionId: ctx.sessionManager.getSessionId(),
-			questions: Object.keys(questions).length
+			questions: Object.keys(questions).length,
+			timeoutMs
 		}
 		const scope = telemetry.scope(metrics.sessionId)
 		try {
 			const result = await ask(state, questions, {
-				timeoutMs: config.timeoutMs,
+				timeoutMs,
 				apiKey: config.apiKey,
 				baseUrl: config.baseUrl,
 				model: config.model,
@@ -183,6 +186,7 @@ export default function (pi: ExtensionAPI) {
 		omp.on('session_branch', resetSession)
 	}
 
+	registerLoopGuard(pi, h)
 	const expand = omp && registerBatch(omp, h)
 	pi.on('tool_call', (event, ctx) => {
 		if (event.toolName === 'eval') {
@@ -216,9 +220,28 @@ function registerControls(
 ) {
 	pi.registerCommand('jev-harness', {
 		description:
-			'jev-harness: doctor [--probe] | tools | on | log | off | stats | eval | pass | fail',
+			'jev-harness: doctor [--probe] | tools | on | log | off | stats | eval | pass | fail | selection canary | selection off',
 		handler: async (args, ctx) => {
 			const mode = (args ?? '').trim()
+			if (mode === 'selection canary' || mode === 'selection off') {
+				if (
+					!host.omp ||
+					(mode === 'selection canary' && (h.config.mode !== 'on' || h.toolsOnly || !active(h)))
+				) {
+					ctx.ui.notify(
+						'The tool selection canary requires OMP with active Jev harness mode on.',
+						'warning'
+					)
+					return
+				}
+				await resetSession()
+				if (mode === 'selection canary') h.toolSelectionSession = ctx.sessionManager.getSessionId()
+				ctx.ui.notify(
+					`Tool selection canary ${mode === 'selection canary' ? 'enabled for this session' : 'disabled'}.`,
+					'info'
+				)
+				return
+			}
 			if (mode === 'doctor' || mode === 'doctor --probe') {
 				const info = await diagnose(pi, h.config, {
 					...host,

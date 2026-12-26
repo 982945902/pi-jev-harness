@@ -15,15 +15,19 @@ type Handler = (
 
 export function testHost() {
 	const active = ['read', DISCOVER_TOOL, DELEGATE_TOOL, 'edit']
+	const catalog = new Set(active)
 	const handlers = new Map<string, Handler>()
 	const api: Partial<ExtensionAPI> = {
 		on(name, fn) {
 			// SAFETY: emit supplies the matching event for each registered hook.
 			handlers.set(name, fn as Handler)
 		},
-		getActiveTools: () => [...active],
-		// SAFETY: the router reads only tool names and descriptions.
-		getAllTools: () => active.map((name) => ({ name, description: name }) as ToolInfo),
+		getActiveTools: () => {
+			for (const name of active) catalog.add(name)
+			return [...active]
+		},
+		// SAFETY: these fixtures supply only the metadata consumed by the harness.
+		getAllTools: () => [...catalog].map((name) => ({ name, description: name }) as ToolInfo),
 		setActiveTools: (tools: string[]) => {
 			active.splice(0, active.length, ...tools)
 		},

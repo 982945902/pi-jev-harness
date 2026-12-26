@@ -3,15 +3,22 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
-import type { ExecResult, ExtensionContext, ToolResultEvent } from '@earendil-works/pi-coding-agent'
+import type {
+	ExecResult,
+	ExtensionAPI,
+	ExtensionContext,
+	ToolResultEvent
+} from '@earendil-works/pi-coding-agent'
+import * as zod from '@oh-my-pi/omptype/zod'
 
+import { activateFilteredTool, registerToolDiscovery } from './discover.ts'
 import { Evaluation } from './evaluation.ts'
 import { testHarness, testHost } from './hooks.fixture.ts'
-import type { Answers } from './jev.ts'
+import type { Answers, Result } from './jev.ts'
 import { registerRouting } from './route.ts'
 import { observer } from './telemetry.fixture.ts'
 import { onToolResult } from './tools.ts'
-import { DELEGATE_TOOL, DISCOVER_TOOL } from './types.ts'
+import { DELEGATE_TOOL, DISCOVER_TOOL, type Harness } from './types.ts'
 
 function fixture(t: TestContext, delegate = true, host: 'pi' | 'omp' = 'omp') {
 	const cwd = mkdtempSync(join(tmpdir(), 'jev-hooks-'))
@@ -53,13 +60,15 @@ function fixture(t: TestContext, delegate = true, host: 'pi' | 'omp' = 'omp') {
 void test('shadow selection observes accepted OMP work without waiting or hiding tools', async (t) => {
 	const { h, active, start, emit, logs } = fixture(t, false)
 	h.config.toolSelection = 'shadow'
-	h.config.route = false
+	h.config.routeStrategy = 'full'
 	h.config.prefetch = false
 	active.push('lookup', 'deploy', 'foldport_search')
 	const initial = [...active]
-	const deferred = Promise.withResolvers<Awaited<ReturnType<typeof h.jev>>>()
+	const deferred = Promise.withResolvers<Result | null>()
 	const requests: string[][] = []
-	h.jev = (_what, _state, questions) => {
+	const originalJev = h.jev
+	h.jev = (what, state, questions, ctx, options) => {
+		if (what !== 'tool_selection') return originalJev(what, state, questions, ctx, options)
 		requests.push(Object.keys(questions))
 		return deferred.promise
 	}
@@ -67,7 +76,7 @@ void test('shadow selection observes accepted OMP work without waiting or hiding
 	await start()
 	await emit('agent_start', {})
 	await emit('message_start', { message: { role: 'user' } })
-	assert.deepEqual(requests, [['use_lookup', 'use_deploy']])
+	assert.deepEqual(requests, [['use_deploy', 'use_lookup']])
 	assert.deepEqual(active, initial)
 	for (const toolName of ['read', 'lookup', 'lookup'])
 		await emit('tool_execution_end', { toolName, isError: false })
@@ -92,14 +101,23 @@ void test('shadow selection observes accepted OMP work without waiting or hiding
 				sessionId: 'trial',
 				active: initial.length,
 				candidates: 2,
+				shortlisted: 2,
 				actual: ['read', 'lookup', 'deploy', 'new_tool'],
 				outside: ['new_tool'],
 				used: ['lookup', 'deploy'],
+				shortlistMissed: [],
+				shortlistRecall: 1,
+				schemaBytes: 80,
+				shortlistSchemaBytes: 80,
 				selected: ['lookup'],
 				ms: 15,
 				tokens: 42,
+				cacheHit: false,
 				status: 'ok',
 				missed: ['deploy'],
+				selectedSchemaBytes: 40,
+				estimatedSchemaBytesSaved: 40,
+				precision: 1,
 				recall: 0.5
 			}
 		]
@@ -343,6 +361,227 @@ void test('full routing keeps tool discovery and restores hidden tools after age
 	assert.deepEqual(active, ['read', DISCOVER_TOOL, DELEGATE_TOOL])
 	await emit('agent_end', {})
 	assert.ok(active.includes('edit'))
+})
+
+function discoveryInvoker(api: ExtensionAPI, h: Harness) {
+	type Discovery = {
+		parameters: { parse(input: unknown): unknown }
+		execute(
+			id: string,
+			input: unknown,
+			signal: undefined,
+			update: undefined,
+			context: object
+		): Promise<{
+			details: { tools: { name: string }[]; activated?: string; hidden?: string[] }
+		}>
+	}
+
+	let registered: Discovery | undefined
+	registerToolDiscovery(
+		{
+			...api,
+			zod,
+			registerTool(tool: unknown) {
+				// SAFETY: registerToolDiscovery installs this tool and invoke parses through its schema.
+				registered = tool as Discovery
+			}
+		},
+		h
+	)
+	return (input: { query: string; activate?: boolean }) => {
+		assert.ok(registered)
+		return registered.execute(
+			'discover',
+			registered.parameters.parse(input),
+			undefined,
+			undefined,
+			{}
+		)
+	}
+}
+
+void test('explicit activation reopens only an exact tool hidden by this turn', async (t) => {
+	const { start, emit, h, active, api } = fixture(t, false)
+	h.config.routeStrategy = 'full'
+	active.push('not_enabled')
+	api.getActiveTools()
+	active.pop()
+	await start()
+	assert.ok(!active.includes('edit'))
+	const invoke = discoveryInvoker(api, h)
+	assert.deepEqual((await invoke({ query: 'edit' })).details.hidden, ['edit'])
+	assert.ok(!active.includes('edit'))
+	assert.equal((await invoke({ query: 'edi', activate: true })).details.activated, undefined)
+	assert.deepEqual((await invoke({ query: 'not_enabled', activate: true })).details.tools, [])
+	assert.equal((await invoke({ query: 'edit', activate: true })).details.activated, 'edit')
+	assert.ok(active.includes('edit'))
+	await emit('agent_end', {})
+	assert.equal(h.toolFilter, undefined)
+	assert.deepEqual(active, ['read', DISCOVER_TOOL, DELEGATE_TOOL, 'edit'])
+})
+
+void test('activation and restoration respect external changes to the active set', async (t) => {
+	const { start, emit, h, active, api } = fixture(t, false)
+	h.config.routeStrategy = 'full'
+	await start()
+	active.splice(active.indexOf('read'), 1)
+	assert.equal(await activateFilteredTool(api, h, 'edit'), undefined)
+	await emit('agent_end', {})
+	assert.deepEqual(active, [DISCOVER_TOOL, DELEGATE_TOOL])
+})
+
+function canaryFixture(t: TestContext) {
+	const host = fixture(t, false)
+	const { active, h } = host
+	h.config.route = false
+	h.config.prefetch = false
+	h.config.toolSelection = 'shadow'
+	active.push('lookup', 'archive', 'deploy', 'web_search')
+	h.jev = (what) => {
+		host.calls.push(what)
+		return Promise.resolve({
+			answers: {
+				use_archive: { type: 'noul', noul: 0 },
+				use_lookup: { type: 'noul', noul: 1 },
+				use_deploy: { type: 'noul', noul: 0 },
+				use_web_search: { type: 'noul', noul: 0 }
+			},
+			inputTokens: 12,
+			ms: 2
+		})
+	}
+	return {
+		...host,
+		baseline: [...active],
+		optIn: () => {
+			h.toolSelectionSession = 'trial'
+		}
+	}
+}
+
+void test('session canary filters once, reopens exact tools and restores the ordered baseline', async (t) => {
+	const { h, api, active, baseline, start, emit, optIn, calls, logs } = canaryFixture(t)
+	assert.equal(await start(), undefined)
+	assert.deepEqual(active, baseline)
+	assert.deepEqual(calls, [])
+	await emit('agent_end', {})
+	optIn()
+	assert.match((await start())?.systemPrompt ?? '', /jev_find_tools/)
+	await start()
+	assert.deepEqual(calls, ['tool_selection'])
+	assert.deepEqual(
+		active,
+		baseline.filter((name) => !['archive', 'deploy'].includes(name))
+	)
+	await emit('agent_start', {})
+	const invoke = discoveryInvoker(api, h)
+	assert.deepEqual((await invoke({ query: 'archive' })).details.hidden, ['archive'])
+	assert.equal((await invoke({ query: 'arch', activate: true })).details.activated, undefined)
+	assert.equal((await invoke({ query: 'Archive', activate: true })).details.activated, undefined)
+	assert.equal((await invoke({ query: 'archive', activate: true })).details.activated, 'archive')
+	await emit('tool_execution_end', { toolName: 'archive', isError: false })
+	await emit('agent_end', { willContinue: true })
+	assert.ok(!active.includes('deploy'))
+	await emit('agent_end', {})
+	assert.deepEqual(active, baseline)
+	assert.equal(h.toolFilter, undefined)
+	assert.equal(h.toolSelectionSession, 'trial')
+	assert.ok(logs.some((entry) => JSON.stringify(entry).includes('"usedAfterOpening":["archive"]')))
+	await start()
+	assert.ok(!active.includes('deploy'))
+	await emit('session_start', {})
+	assert.deepEqual(active, baseline)
+	assert.equal(h.toolSelectionSession, undefined)
+	await start()
+	assert.deepEqual(active, baseline)
+})
+
+void test('session canary fails open on invalid, empty, timed-out or aborted predictions', async (t) => {
+	for (const failure of ['invalid', 'empty', 'timeout', 'abort']) {
+		await t.test(failure, async (subtest) => {
+			const { h, start, baseline, active, optIn } = canaryFixture(subtest)
+			const controller = new AbortController()
+			const budget = new AbortController()
+			if (failure === 'timeout') subtest.mock.method(AbortSignal, 'timeout', () => budget.signal)
+			h.jev = () => {
+				if (failure === 'abort') controller.abort()
+				if (failure === 'timeout') budget.abort()
+				if (failure === 'abort' || failure === 'timeout') return new Promise(() => {})
+				const answers: Answers =
+					failure === 'invalid'
+						? {}
+						: Object.fromEntries(
+								['archive', 'deploy', 'lookup', 'web_search'].map((name) => [
+									`use_${name}`,
+									{ type: 'noul', noul: 0 }
+								])
+							)
+				return Promise.resolve({ answers, ms: 0, inputTokens: 1 })
+			}
+			optIn()
+			assert.equal(await start(controller.signal), undefined)
+			assert.deepEqual(active, baseline)
+			assert.equal(h.toolFilter, undefined)
+		})
+	}
+})
+
+void test('canary preserves explicitly named tools and skips a changed active inventory', async (t) => {
+	const { h, emit, start, optIn, baseline, active } = canaryFixture(t)
+	optIn()
+	await emit('before_agent_start', { prompt: 'Use deploy', systemPrompt: 'system' })
+	assert.deepEqual(
+		active,
+		baseline.filter((name) => name !== 'archive')
+	)
+	await emit('agent_end', {})
+	const result = h.jev
+	h.jev = (...args) => {
+		active.push('new_tool')
+		return result(...args)
+	}
+	assert.equal(await start(), undefined)
+	assert.deepEqual(active, [...baseline, 'new_tool'])
+	await emit('agent_end', {})
+	assert.deepEqual(active, [...baseline, 'new_tool'])
+})
+
+void test('canary restores a partial failed apply and handles an in-flight activation at shutdown', async (t) => {
+	const { h, api, start, emit, active, baseline, optIn } = canaryFixture(t)
+	const set = api.setActiveTools
+	api.setActiveTools = (names) => {
+		if (names.length < baseline.length) {
+			set(names.filter((name) => name !== 'read'))
+			throw new Error('partial host failure')
+		}
+		return set(names)
+	}
+	optIn()
+	assert.equal(await start(), undefined)
+	assert.deepEqual(active, baseline)
+	await emit('agent_end', {})
+	api.setActiveTools = set
+	await start()
+	const entered = Promise.withResolvers<void>()
+	const release = Promise.withResolvers<void>()
+	Object.assign(api, {
+		async setActiveTools(names: string[]) {
+			if (!names.includes('deploy')) {
+				entered.resolve()
+				await release.promise
+			}
+			set(names)
+		}
+	})
+	const activation = activateFilteredTool(api, h, 'archive')
+	await entered.promise
+	const shutdown = emit('session_shutdown', {})
+	release.resolve()
+	assert.equal(await activation, undefined)
+	await shutdown
+	assert.deepEqual(active, baseline)
+	assert.equal(h.toolSelectionSession, undefined)
 })
 
 void test('log mode gathers judgments without sending data to the model or delegate', async (t) => {

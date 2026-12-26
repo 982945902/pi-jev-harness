@@ -9,8 +9,6 @@ const endpoint = 'http://127.0.0.1:3425/v1/systemone'
 
 const model = 'openrouter/~typesafe/jev-latest'
 
-const timeoutMs = 1500
-
 export const effort = {
 	low: 'direct mechanical work',
 	medium: 'localized reasoning or a boundary case',
@@ -355,7 +353,12 @@ function parseSignals(answers: Answers, recommended: Target): Signals {
 	}
 }
 
-export async function judgeBudget(text: string, menu: Menu, signal?: AbortSignal) {
+export async function judgeBudget(
+	text: string,
+	menu: Menu,
+	signal?: AbortSignal,
+	timeoutMs = 1500
+) {
 	if (
 		signal?.aborted ||
 		!menu.targets.length ||
