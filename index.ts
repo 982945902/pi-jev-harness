@@ -12,6 +12,7 @@ import type { ExtensionAPI as OmpExtensionAPI } from '@oh-my-pi/pi-coding-agent'
 import { registerBatch } from './batch.ts'
 import { registerBudget } from './budget.ts'
 import { loadConfig } from './config.ts'
+import { registerCpp } from './cpp.ts'
 import { registerDelegate, type RoutedDelegate } from './delegate.ts'
 import { registerDiff } from './diff.ts'
 import { registerToolDiscovery } from './discover.ts'
@@ -195,6 +196,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		return onToolCall(h, event, ctx)
 	})
+	if (omp) registerCpp(omp, () => h.config.mode === 'on')
 	if (omp) registerReadMany(omp, () => h.config.mode === 'on')
 	if (omp) registerBudget(omp, h)
 
