@@ -22,6 +22,7 @@ import { registerExecutor } from './execute.ts'
 import { registerExtract } from './extract.ts'
 import { registerJevGrep } from './grep.ts'
 import { ask } from './jev.ts'
+import { enterLayerFS } from './layerfs.ts'
 import { operationTimeout, registerLoopGuard } from './loop-guard.ts'
 import { registerReadMany } from './read-many.ts'
 import { registerRouting } from './route.ts'
@@ -151,6 +152,7 @@ export default function (pi: ExtensionAPI) {
 	const delegate: RoutedDelegate | undefined =
 		delegateModel && omp ? registerDelegate(omp, h, delegateModel) : undefined
 	if (omp) {
+		enterLayerFS()
 		registerPointTools(omp, h)
 		const executorModel =
 			process.env.PI_JEV_EXECUTOR_MODEL?.trim() || h.config.executorModel || '@smol'
