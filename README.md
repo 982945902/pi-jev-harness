@@ -52,6 +52,16 @@ export TYPESAFE_API_KEY=...    # Optional for local tools. See https://console.t
 
 No extra runtime dependencies. Use Node 22.18 or newer and put `rg` (ripgrep) on the path for project search. From this checkout, launch `omp --no-extensions -e ./index.ts` to use the OMP tools.
 
+## C++ cells in OMP
+
+On Apple silicon macOS, place the trusted standalone FTLC executable at `~/.ftlc/bin/ftlc`. Start a fresh OMP session with Jev on and native eval enabled. Jev adds `cpp` to `eval` and delegates the original languages to OMP. Example tool input
+
+```json
+{"language":"cpp","code":"#include <cstdio>\nint main() { std::printf(\"%d\\n\", 6 * 7); }"}
+```
+
+Supply a complete C++23 program with `main`. Each call compiles with `-O2` and runs in a fresh temporary directory under `sandbox-exec`. No persistent state, workspace access, network, or eval helpers. Source and each output stream are limited to 64 KiB. The combined deadline defaults to 30 seconds and is capped there even for `timeout: 0`. Use trusted snippets only. There is no dedicated memory quota.
+
 ## Check the running plugin
 
 Run `/jev-harness doctor` in the session that will use the tools. It reports the host, mode, plugin directory, package version and source fingerprints at load time and on disk. It distinguishes inactive tools from unregistered tools and checks the requirements for each eval shortcut. It checks for ripgrep and gateway configuration locally. If the fingerprints differ, start a fresh OMP process to pick up the current source. Use `omp --resume` to continue a saved conversation.
